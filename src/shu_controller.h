@@ -84,7 +84,8 @@ public:
         return maxCapFps;
     }
 
-    void update(float dt, const InputState& in, float dpiScale, SpeedMode speedMode = SpeedMode::Turbo) {
+    void update(float dt, const InputState& in, float dpiScale, SpeedMode speedMode = SpeedMode::Turbo,
+                BeanId bean = BeanId::Shu) {
         dt = clampf(dt, 0.001f, 0.05f);
         time_ += static_cast<double>(dt);
         // Keep cyclic float time bounded in [0, 86400) so multi-week 120 Hz sessions never lose precision
@@ -417,21 +418,21 @@ public:
             float u = 1.0f - (demoTimer_ / std::max(demoDuration_, 0.01f));
             blendRate = 10.0f;
             switch (demoClip_) {
-                case ClipId::HappyHop:    target = clips::evalHappyHop(animT); break;
-                case ClipId::LongStretch: target = clips::evalLongStretch(u, animT); blendRate = 8.5f; break;
-                case ClipId::Shock:       target = clips::evalShock(u, animT); blendRate = 18.0f; break;
-                case ClipId::Nod:         target = clips::evalNod(u, animT); break;
-                case ClipId::Run:         target = clips::evalRun(animT); break;
-                default:                  target = clips::evalClickBounce(u, animT); break;
+                case ClipId::HappyHop:    target = clips::evalHappyHop(animT, bean); break;
+                case ClipId::LongStretch: target = clips::evalLongStretch(u, animT, bean); blendRate = 8.5f; break;
+                case ClipId::Shock:       target = clips::evalShock(u, animT, bean); blendRate = 18.0f; break;
+                case ClipId::Nod:         target = clips::evalNod(u, animT, bean); break;
+                case ClipId::Run:         target = clips::evalRun(animT, bean); break;
+                default:                  target = clips::evalClickBounce(u, animT, bean); break;
             }
         } else if (shockTimer_ > 0.0f) {
             activeClip = ClipId::Shock;
             blendRate = 20.0f;
-            target = clips::evalShock(1.0f - shockTimer_ / shockDuration_, animT);
+            target = clips::evalShock(1.0f - shockTimer_ / shockDuration_, animT, bean);
         } else if (clickTimer_ > 0.0f) {
             activeClip = ClipId::ClickBounce;
             blendRate = 18.0f;
-            target = clips::evalClickBounce(1.0f - clickTimer_ / clickDuration_, animT);
+            target = clips::evalClickBounce(1.0f - clickTimer_ / clickDuration_, animT, bean);
         } else if (scrollTimer_ > 0.0f) {
             activeClip = ClipId::ScrollRoll;
             blendRate = 16.0f;
@@ -443,11 +444,11 @@ public:
         } else if (happyTimer_ > 0.0f) {
             activeClip = ClipId::HappyHop;
             blendRate = 11.0f;
-            target = clips::evalHappyHop(animT);
+            target = clips::evalHappyHop(animT, bean);
         } else if (wakeTimer_ > 0.0f && !moving) {
             activeClip = ClipId::WakeUp;
             blendRate = 10.0f;
-            target = clips::evalWakeUp(1.0f - wakeTimer_ / wakeDuration_, animT);
+            target = clips::evalWakeUp(1.0f - wakeTimer_ / wakeDuration_, animT, bean);
         } else if (skidding) {
             activeClip = ClipId::SkidBrake;
             blendRate = 16.0f;
@@ -455,12 +456,12 @@ public:
         } else if (zooming) {
             activeClip = ClipId::Run;
             blendRate = 12.0f;
-            target = clips::evalRun(animT);
+            target = clips::evalRun(animT, bean);
         } else if (moving) {
             activeClip = ClipId::Walk;
             blendRate = 10.5f;
             float gaitAmp = smoothstep(8.0f, 95.0f, walkSpd);
-            target = clips::evalWalkPhase(walkPhase_, animT, walkSpd01, gaitAmp);
+            target = clips::evalWalkPhase(walkPhase_, animT, walkSpd01, gaitAmp, bean);
         } else if (brakeTimer_ > 0.0f) {
             activeClip = ClipId::BrakeSettle;
             blendRate = 14.0f;
@@ -476,11 +477,11 @@ public:
         } else if (sleepStage_ == SleepStage::Sleeping) {
             activeClip = ClipId::Sleep;
             blendRate = 6.0f;
-            target = clips::evalSleep(animT);
+            target = clips::evalSleep(animT, bean);
         } else {
             activeClip = ClipId::Idle;
             blendRate = 7.5f;
-            target = clips::evalIdle(animT, blinkOpen);
+            target = clips::evalIdle(animT, blinkOpen, bean);
         }
 
         target.yaw = facingYaw;

@@ -4,6 +4,11 @@
 
 namespace shu {
 
+enum class BeanId : int {
+    Shu  = 0, // 黍泡泡 (Shu Bean)
+    Nian = 1, // 年泡泡 (Nian Bean)
+};
+
 enum class FaceExpr : int {
     Default = 0,  // Plush signature half-lidded sage-green eyes + ω mouth (modulated smoothly by eyeOpen!)
     Blink   = 1,  // Closed gentle curved lids + ω mouth

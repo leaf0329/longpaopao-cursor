@@ -18,6 +18,7 @@
 namespace shu {
 
 struct RenderOpts {
+    BeanId bean          = BeanId::Shu; // Active character (Shu Bean / Nian Bean)
     int   width          = 200;    // Output buffer width (physical px)
     int   height         = 200;    // Output buffer height (physical px)
     float scale          = 1.0f;   // Character scale multiplier
@@ -213,6 +214,29 @@ public:
 
     static constexpr Color3 COL_OUTLINE     = Color3::fromHex(0x232020);
     static constexpr Color3 COL_STICKER     = Color3::fromHex(0xF6F6F3);
+
+    // Nian Bean (年泡泡) signature warm-ivory & cinnabar-red palette (Ref: 171528 / 171550 / 171521)
+    static constexpr Color3 COL_NIAN_BODY_BASE = Color3::fromHex(0xF7F4F0);
+    static constexpr Color3 COL_NIAN_RED_BASE  = Color3::fromHex(0xC8352B);
+    static constexpr Color3 COL_NIAN_RED_LIT   = Color3::fromHex(0xE4523E);
+    static constexpr Color3 COL_NIAN_RED_SHAD  = Color3::fromHex(0x941E1B);
+    static constexpr Color3 COL_NIAN_TAIL_BASE = Color3::fromHex(0xC4312C);
+    static constexpr Color3 COL_NIAN_TAIL_LIT  = Color3::fromHex(0xDF4D3E);
+    static constexpr Color3 COL_NIAN_TAIL_SHAD = Color3::fromHex(0x911B1C);
+    static constexpr Color3 COL_NIAN_TAIL_SWRL = Color3::fromHex(0x480B0E);
+    static constexpr Color3 COL_NIAN_BEAD_BASE = Color3::fromHex(0xF5E6B2);
+    static constexpr Color3 COL_NIAN_BEAD_LIT  = Color3::fromHex(0xFFF9E2);
+    static constexpr Color3 COL_NIAN_BEAD_SHAD = Color3::fromHex(0xC9B47A);
+    static constexpr Color3 COL_NIAN_GOLD_BASE = Color3::fromHex(0xE8BC58);
+    static constexpr Color3 COL_NIAN_GOLD_LIT  = Color3::fromHex(0xF8DA82);
+    static constexpr Color3 COL_NIAN_GOLD_SHAD = Color3::fromHex(0xBE8E34);
+    static constexpr Color3 COL_NIAN_CORD_BASE = Color3::fromHex(0x4B1615);
+    static constexpr Color3 COL_NIAN_CORD_LIT  = Color3::fromHex(0x6E221F);
+    static constexpr Color3 COL_NIAN_EYE_LILAC = Color3::fromHex(0xCC9FD4);
+    static constexpr Color3 COL_NIAN_BROW_FILL = Color3::fromHex(0xC63C29);
+    static constexpr Color3 COL_NIAN_BROW_EDGE = Color3::fromHex(0x8A1E18);
+    static constexpr Color3 COL_NIAN_SASH_RED  = Color3::fromHex(0xC2382C);
+    static constexpr Color3 COL_NIAN_DROOL     = Color3::fromHex(0x7CCEF8);
 
     void render(const ShuPose& pose, const RenderOpts& opts, uint8_t* outPixels, bool outRGBA = false) {
         const int W = opts.width;
@@ -500,7 +524,7 @@ public:
         const bool hasFgFx = opts.enableFx && (pose.fxZzz > 0.02f || pose.fxHearts > 0.02f || pose.fxShock > 0.02f || pose.fxSpark > 0.02f);
         const bool hasRainbow = opts.enableFx && (pose.fxRainbow > 0.02f);
         const float aaPx = 0.72f;
-        // Zzz only covers two small letters beside the head, so the rest of the frame can still be skipped
+        // Zzz only covers two small letters beside the head (plus Nian's chili pillow during sleep!)
         const bool zzzOnly = hasFgFx && pose.fxHearts <= 0.02f && pose.fxShock <= 0.02f && pose.fxSpark <= 0.02f;
         Vec3 zzz[2]; // x, y = letter center, z = half extent including its outline
         for (int i = 0; i < 2; ++i) {
@@ -508,12 +532,21 @@ public:
             zzz[i] = zzzLetter(pose.fxPhase, i, s);
             zzz[i].z = s * 1.24f + 0.026f + invPxPerUnit_ * 1.5f;
         }
+        const float sYaw = std::sin(pose.yaw);
+        const float chiliFade = smoothstep(0.02f, 0.16f, std::fabs(sYaw));
+        const bool hasNianChili = (bean_ == BeanId::Nian) && opts.enableFx && (pose.fxZzz > 0.05f) && (chiliFade > 0.01f);
+        const float chiliDir = (sYaw >= 0.0f) ? 1.0f : -1.0f;
+        const float chiliCx = chiliDir * (0.58f + 0.20f * std::fabs(sYaw));
+        const float chiliCy = 0.032f;
         auto fxMayCover = [&](float cx, float cy) {
             if (!zzzOnly) return hasFgFx;
             for (const Vec3& z : zzz) {
                 if (std::fabs(cx - z.x) < z.z && std::fabs(cy - z.y) < z.z) return true;
             }
             return false;
+        };
+        auto chiliMayCover = [&](float cx, float cy) {
+            return hasNianChili && std::fabs(cx - chiliCx) < 0.48f && std::fabs(cy - chiliCy) < 0.36f;
         };
 
         if (!opts.bgClearOpaque) {
@@ -527,10 +560,11 @@ public:
             }
         }
 
-        int cxMin = hasRainbow ? 0 : std::max(0, std::min(x0, static_cast<int>(std::floor(centerX_ - 0.85f * pxPerUnit_))));
-        int cxMax = hasRainbow ? (W - 1) : std::min(W - 1, std::max(x1, static_cast<int>(std::ceil(centerX_ + 0.85f * pxPerUnit_))));
-        int cyMin = hasFgFx ? 0 : std::max(0, y0);
-        int cyMax = std::min(H - 1, std::max(y1, static_cast<int>(std::ceil(centerY_ + 0.42f * pxPerUnit_))));
+        float xMargin = hasNianChili ? 1.32f : 0.85f;
+        int cxMin = hasRainbow ? 0 : std::max(0, std::min(x0, static_cast<int>(std::floor(centerX_ - xMargin * pxPerUnit_))));
+        int cxMax = hasRainbow ? (W - 1) : std::min(W - 1, std::max(x1, static_cast<int>(std::ceil(centerX_ + xMargin * pxPerUnit_))));
+        int cyMin = (hasFgFx || hasRainbow) ? 0 : std::max(0, y0);
+        int cyMax = hasRainbow ? (H - 1) : std::min(H - 1, std::max(y1, static_cast<int>(std::ceil(centerY_ + 0.42f * pxPerUnit_))));
 
         pool_.parallelRows(cyMin, cyMax, 16, [&](int r0, int r1) {
             for (int py = r0; py <= r1; ++py) {
@@ -539,10 +573,11 @@ public:
                     int idx = py * W + px;
                     float dOut = minDistPx_[idx];
                     float bodyA = alphaBuf_[idx];
-                    // Ultra-fast skip when strictly outside outline, shadow band, and active FX!
+                    // Ultra-fast skip when strictly outside outline, shadow band, chili pillow, and active FX!
                     float cx = ((px + 0.5f) - centerX_) * invPxPerUnit_;
                     const bool fxHere = hasFgFx && fxMayCover(cx, cy);
-                    if (bodyA <= 0.002f && dOut >= inkPx + stickerPx + aaPx && !hasRainbow && cy > 0.25f && !fxHere) {
+                    const bool chiliHere = chiliMayCover(cx, cy);
+                    if (bodyA <= 0.002f && dOut >= inkPx + stickerPx + aaPx && !hasRainbow && cy > 0.25f && !fxHere && !chiliHere) {
                         continue;
                     }
 
@@ -571,9 +606,16 @@ public:
                         if (shA > 0.002f) blendOver(Color3{0.10f, 0.13f, 0.18f}, shA);
                     }
 
+                    // Nian's sleeping red chili pepper pillow sits BEHIND her cheek so it never covers her face/drool!
+                    if (chiliHere) {
+                        Color3 chCol;
+                        float chA = evalNianChiliBg(cx, cy, chiliCx, chiliCy, chiliDir, pose, chCol) * chiliFade;
+                        if (chA > 0.002f) blendOver(chCol, chA);
+                    }
+
                     if (hasRainbow) {
                         Color3 rbCol;
-                        float rbA = evalRainbowTrail(cx, cy, pose, rbCol);
+                        float rbA = evalRainbowTrail(cx, cy, pose, opts.stickerBorder, rbCol);
                         if (rbA > 0.005f) blendOver(rbCol, rbA * pose.fxRainbow);
                     }
 
@@ -678,10 +720,13 @@ private:
     Vec3 lightDirLocal_{};
 
     ShuPose pose_{};
+    BeanId bean_ = BeanId::Shu;
     float invSqY_ = 1.0f;
     float invStXZ_ = 1.0f;
     float scaleComp_ = 1.0f;
     float longAmt_ = 0.0f;
+    float hornForkK_ = 0.068f;
+    int   numSpikes_ = 3;
 
     Vec3 pHead_{}, pMid_{}, pRump_{}, pTailTip_{};
     Vec3 hornBaseL_{}, hornMidL_{}, hornTipL_{}, hornFwdL_{};
@@ -689,6 +734,7 @@ private:
 
     Mat3 rightBeadBasis_{};
     Vec3 rightBeadCenter_{};
+    Vec3 nianBeadCenter_{};
 
     Mat3 leftCordBasis_{};
     Vec3 leftCordCenter_{};
@@ -699,6 +745,11 @@ private:
     Vec3 footR_[4]{};
     Vec3 tailAnchor_{};
     Mat3 tailBasis_{};
+    Vec2  trailAnchor_{};
+    Vec2  trailDir_{1.0f, 0.0f};
+    Vec2  trailPerp_{0.0f, 1.0f};
+    float trailLenScale_ = 1.0f;
+    float trailVis_ = 1.0f;
 
     Vec3  allSphereCam_{};
     float allSphereRad_ = 1.5f;
@@ -715,7 +766,9 @@ private:
     Capsule8 bodyCap_[3]{};
     Capsule8 hornCap_[2][3]{};
     Capsule8 tailCap_[3]{};
-    Dorsal8  spike_[3]{};
+    Capsule8 nianTailFlame_{};
+    Capsule8 nianCordCap_{};
+    Dorsal8  spike_[4]{};
 
     int bufW_ = 0, bufH_ = 0;
     std::vector<Block>   blocks_;
@@ -740,7 +793,7 @@ private:
         if (!bodyValid_ || o.bodyReuseTolPx <= 0.0f) return false;
         const ShuPose& b = bodyPose_;
         const RenderOpts& c = bodyOpts_;
-        if (o.width != c.width || o.height != c.height || o.scale != c.scale ||
+        if (o.bean != c.bean || o.width != c.width || o.height != c.height || o.scale != c.scale ||
             o.cameraElevDeg != c.cameraElevDeg || o.stickerBorder != c.stickerBorder) return false;
         if (std::fabs(o.subpixelX - c.subpixelX) > 0.02f || std::fabs(o.subpixelY - c.subpixelY) > 0.02f) return false;
         if (p.expr != b.expr || std::fabs(p.eyeOpen - b.eyeOpen) > 0.01f || std::fabs(p.lookX - b.lookX) > 0.01f ||
@@ -784,9 +837,13 @@ private:
 
     void prepareFrame(const ShuPose& pose, const RenderOpts& opts) {
         pose_ = pose;
+        bean_ = opts.bean;
+        const bool isNian = (bean_ == BeanId::Nian);
         longAmt_ = clampf(pose.longBean, 0.0f, 1.0f);
 
-        float baseUnit = std::min(opts.width, opts.height) * 0.35f * opts.scale;
+        // Reserve extra horizontal clearance for Nian's longer twin-flame tail on HappyHop & Shock across all yaw angles
+        const float unitFactor = isNian ? 0.315f : 0.35f;
+        float baseUnit = std::min(opts.width, opts.height) * unitFactor * opts.scale;
         if (longAmt_ > 0.01f) {
             baseUnit *= lerpf(1.0f, 0.75f, longAmt_);
         }
@@ -838,43 +895,71 @@ private:
         float hw = pose.hornWiggle;
         Vec3 hOff = pHead_ - p0Norm;
 
-        // Character LEFT horn (+X, viewer's right in front view -> SNUG WHITE CORD + RED TAG!)
-        hornBaseL_ = hOff + Vec3{ 0.24f, 0.74f,  0.28f};
-        hornMidL_  = hOff + Vec3{ 0.41f + hw * 0.15f, 0.94f,  0.24f};
-        hornTipL_  = hOff + Vec3{ 0.54f + hw * 0.26f, 1.13f,  0.18f};
-        hornFwdL_  = hOff + Vec3{ 0.38f + hw * 0.10f, 0.95f,  0.46f};
+        if (isNian) {
+            // Nian Bean: bold, proudly bifurcated V-crown crimson horns (Ref 171528 / 171550 / 171521)!
+            hornBaseL_ = hOff + Vec3{ 0.25f, 0.72f,  0.26f};
+            hornMidL_  = hOff + Vec3{ 0.42f + hw * 0.14f, 0.93f,  0.16f};
+            hornTipL_  = hOff + Vec3{ 0.54f + hw * 0.24f, 1.14f,  0.06f};
+            hornFwdL_  = hOff + Vec3{ 0.49f + hw * 0.12f, 1.03f,  0.47f};
 
-        // Character RIGHT horn (-X, viewer's left in front view -> JADE PEARL BRACELET!)
-        hornBaseR_ = hOff + Vec3{-0.24f, 0.74f,  0.28f};
-        hornMidR_  = hOff + Vec3{-0.41f + hw * 0.15f, 0.94f,  0.24f};
-        hornTipR_  = hOff + Vec3{-0.54f + hw * 0.26f, 1.13f,  0.18f};
-        hornFwdR_  = hOff + Vec3{-0.38f + hw * 0.10f, 0.95f,  0.46f};
+            hornBaseR_ = hOff + Vec3{-0.25f, 0.72f,  0.26f};
+            hornMidR_  = hOff + Vec3{-0.42f + hw * 0.14f, 0.93f,  0.16f};
+            hornTipR_  = hOff + Vec3{-0.54f + hw * 0.24f, 1.14f,  0.06f};
+            hornFwdR_  = hOff + Vec3{-0.49f + hw * 0.12f, 1.03f,  0.47f};
+        } else {
+            // Shu Bean: slender upward-sweeping horns with cute forward nub
+            hornBaseL_ = hOff + Vec3{ 0.24f, 0.74f,  0.28f};
+            hornMidL_  = hOff + Vec3{ 0.41f + hw * 0.15f, 0.94f,  0.24f};
+            hornTipL_  = hOff + Vec3{ 0.54f + hw * 0.26f, 1.13f,  0.18f};
+            hornFwdL_  = hOff + Vec3{ 0.38f + hw * 0.10f, 0.95f,  0.46f};
+
+            hornBaseR_ = hOff + Vec3{-0.24f, 0.74f,  0.28f};
+            hornMidR_  = hOff + Vec3{-0.41f + hw * 0.15f, 0.94f,  0.24f};
+            hornTipR_  = hOff + Vec3{-0.54f + hw * 0.26f, 1.13f,  0.18f};
+            hornFwdR_  = hOff + Vec3{-0.38f + hw * 0.10f, 0.95f,  0.46f};
+        }
 
         Vec3 rHornDir = normalize(hornMidR_ - hornBaseR_);
         rightBeadBasis_ = Mat3::basisFromAxis(rHornDir, {0, 0, 1});
         rightBeadCenter_ = hornBaseR_ + rHornDir * 0.135f;
 
-        // ISSUE #1 FIX: Snug white cord collar right around emerging left horn neck (clearly readable, zero forehead slice!)
         Vec3 lHornDir = normalize(hornMidL_ - hornBaseL_);
         leftCordBasis_ = Mat3::basisFromAxis(lHornDir, {0, 0, 1});
         leftCordCenter_ = hornBaseL_ + lHornDir * 0.142f;
 
-        leftTagAnchor_ = leftCordCenter_ + Vec3{0.125f, -0.056f, -0.036f};
-        float swayOut = 0.42f + clampf(pose.bounceY * 0.55f + std::fabs(pose.hornWiggle) * 1.2f, 0.0f, 0.28f);
-        float swayBack = 0.28f + clampf(pose.fxRainbow * 0.42f + pose.bounceY * 0.38f, 0.0f, 0.40f);
+        float swayOut = isNian
+            ? (lerpf(0.18f, 0.07f, longAmt_) + clampf(pose.bounceY * 0.45f + std::fabs(pose.hornWiggle) * 1.0f, 0.0f, 0.24f))
+            : (0.42f + clampf(pose.bounceY * 0.55f + std::fabs(pose.hornWiggle) * 1.2f, 0.0f, 0.28f));
+        float swayBack = isNian
+            ? (0.07f + clampf(pose.fxRainbow * 0.45f + pose.bounceY * 0.35f, 0.0f, 0.40f))
+            : (0.28f + clampf(pose.fxRainbow * 0.42f + pose.bounceY * 0.38f, 0.0f, 0.40f));
         Vec3 tagDown = normalize(Vec3{std::sin(swayOut), -std::cos(swayOut) * std::cos(swayBack), -std::sin(swayBack)});
         Vec3 tagWidthZ = normalize(cross(Vec3{1.0f, 0.0f, 0.0f}, tagDown));
         Vec3 tagNormal = normalize(cross(tagDown, tagWidthZ));
-        leftTagBasis_ = {tagNormal, -tagDown, tagWidthZ};
+        if (isNian) {
+            // Gentle ~16 deg yaw toward front so the gold/red talisman face catches nicely in front & 3/4 views!
+            constexpr float ct = 0.961f, st = 0.276f;
+            Vec3 n2 = normalize(tagNormal * ct + tagWidthZ * st);
+            Vec3 z2 = normalize(tagWidthZ * ct - tagNormal * st);
+            leftTagBasis_ = {n2, -tagDown, z2};
+            // Seat larger cream-gold bead cleanly on outer horn base with a crisp visible dark cord gap above tag!
+            nianBeadCenter_ = hornBaseL_ + lHornDir * 0.14f + Vec3{0.155f, -0.055f, 0.015f};
+            leftTagAnchor_ = nianBeadCenter_ + tagDown * 0.138f;
+            nianCordCap_ = Capsule8(nianBeadCenter_, leftTagAnchor_ + tagDown * 0.025f, 0.016f, 0.014f);
+        } else {
+            leftTagBasis_ = {tagNormal, -tagDown, tagWidthZ};
+            leftTagAnchor_ = leftCordCenter_ + Vec3{0.125f, -0.056f, -0.036f};
+        }
 
-        // ---- 4 Low Tucked Yellow Cushion Feet ----
+        // ---- 4 Low Tucked Cushion Feet ----
         Vec3 flNorm = Vec3{ 0.29f, 0.066f,  0.23f} + pose.footFL;
         Vec3 frNorm = Vec3{-0.29f, 0.066f,  0.23f} + pose.footFR;
         Vec3 blNorm = Vec3{ 0.22f, 0.062f, -0.25f} + pose.footBL;
         Vec3 brNorm = Vec3{-0.22f, 0.062f, -0.25f} + pose.footBR;
 
-        Vec3 flLong{ 0.22f, 1.09f, 0.46f};
-        Vec3 frLong{-0.22f, 1.09f, 0.46f};
+        // Nian LongStretch: widen & slightly lower crimson front paws so they clearly read as stubby chest arms (Ref 171521)!
+        Vec3 flLong = isNian ? Vec3{ 0.29f, 0.99f, 0.43f} : Vec3{ 0.22f, 1.09f, 0.46f};
+        Vec3 frLong = isNian ? Vec3{-0.29f, 0.99f, 0.43f} : Vec3{-0.22f, 1.09f, 0.46f};
         Vec3 blLong{ 0.25f, 0.066f, 0.12f};
         Vec3 brLong{-0.25f, 0.066f, 0.12f};
 
@@ -896,27 +981,46 @@ private:
         Vec3 tUp = normalize(cross(tFwd, tRight));
         tailBasis_ = {tRight, tUp, tFwd};
 
-        // ---- 8-lane SDF constants (same shapes as the scalar SDFs below) ----
+        // ---- 8-lane SDF constants ----
         float rMid  = lerpf(0.455f, 0.450f, longAmt_);
         float rRump = lerpf(0.285f, 0.395f, longAmt_);
         bodyCap_[0] = Capsule8(pHead_, pMid_, 0.460f, rMid);
         bodyCap_[1] = Capsule8(pMid_, pRump_, rMid, rRump);
         bodyCap_[2] = Capsule8(pRump_, pTailTip_, lerpf(0.285f, 0.300f, longAmt_), 0.110f);
-        auto setHorn = [](Capsule8* c, const Vec3& base, const Vec3& mid, const Vec3& tip, const Vec3& fwd) {
-            c[0] = Capsule8(base, mid, 0.158f, 0.104f);
-            c[1] = Capsule8(mid, tip, 0.104f, 0.028f);
-            c[2] = Capsule8(lerp3(base, mid, 0.32f), fwd, 0.110f, 0.036f);
+        hornForkK_ = isNian ? 0.042f : 0.068f;
+        auto setHorn = [isNian](Capsule8* c, const Vec3& base, const Vec3& mid, const Vec3& tip, const Vec3& fwd) {
+            if (isNian) {
+                c[0] = Capsule8(base, mid, 0.172f, 0.112f);
+                c[1] = Capsule8(mid, tip, 0.112f, 0.032f);
+                c[2] = Capsule8(lerp3(base, mid, 0.16f), fwd, 0.132f, 0.030f);
+            } else {
+                c[0] = Capsule8(base, mid, 0.158f, 0.104f);
+                c[1] = Capsule8(mid, tip, 0.104f, 0.028f);
+                c[2] = Capsule8(lerp3(base, mid, 0.32f), fwd, 0.110f, 0.036f);
+            }
         };
         setHorn(hornCap_[0], hornBaseL_, hornMidL_, hornTipL_, hornFwdL_);
         setHorn(hornCap_[1], hornBaseR_, hornMidR_, hornTipR_, hornFwdR_);
-        tailCap_[0] = Capsule8({0.0f, 0.05f, -0.14f}, {0.0f, 0.16f, -0.32f}, 0.135f, 0.095f);
-        tailCap_[1] = Capsule8({0.0f, 0.16f, -0.32f}, {0.0f, 0.30f, -0.39f}, 0.095f, 0.048f);
-        tailCap_[2] = Capsule8({0.0f, 0.30f, -0.39f}, {0.0f, 0.34f, -0.29f}, 0.048f, 0.022f);
-        Vec2 tri[3][3];
+        if (isNian) {
+            // Twin up-back sweeping crimson flame peaks (no crab-claw inward hook!)
+            tailCap_[0] = Capsule8({0.0f, 0.05f, -0.13f}, {0.0f, 0.16f, -0.30f}, 0.140f, 0.100f);
+            tailCap_[1] = Capsule8({0.0f, 0.16f, -0.30f}, {0.0f, 0.34f, -0.40f}, 0.100f, 0.044f);
+            tailCap_[2] = Capsule8({0.0f, 0.30f, -0.38f}, {0.0f, 0.43f, -0.44f}, 0.046f, 0.015f);
+            nianTailFlame_ = Capsule8({0.0f, 0.11f, -0.16f}, {0.0f, 0.30f, -0.21f}, 0.084f, 0.019f);
+        } else {
+            tailCap_[0] = Capsule8({0.0f, 0.05f, -0.14f}, {0.0f, 0.16f, -0.32f}, 0.135f, 0.095f);
+            tailCap_[1] = Capsule8({0.0f, 0.16f, -0.32f}, {0.0f, 0.30f, -0.39f}, 0.095f, 0.048f);
+            tailCap_[2] = Capsule8({0.0f, 0.30f, -0.39f}, {0.0f, 0.34f, -0.29f}, 0.048f, 0.022f);
+        }
+        Vec2 tri[4][3];
         spikeTriangles(tri);
-        spike_[0] = Dorsal8(tri[0][0], tri[0][1], tri[0][2], 0.074f, 0.008f, 0.020f);
-        spike_[1] = Dorsal8(tri[1][0], tri[1][1], tri[1][2], 0.078f, 0.008f, 0.020f);
-        spike_[2] = Dorsal8(tri[2][0], tri[2][1], tri[2][2], 0.070f, 0.008f, 0.019f);
+        numSpikes_ = isNian ? 4 : 3;
+        spike_[0] = Dorsal8(tri[0][0], tri[0][1], tri[0][2], isNian ? 0.062f : 0.074f, 0.008f, 0.020f);
+        spike_[1] = Dorsal8(tri[1][0], tri[1][1], tri[1][2], isNian ? 0.066f : 0.078f, 0.008f, 0.020f);
+        spike_[2] = Dorsal8(tri[2][0], tri[2][1], tri[2][2], isNian ? 0.058f : 0.070f, 0.008f, 0.019f);
+        if (isNian) {
+            spike_[3] = Dorsal8(tri[3][0], tri[3][1], tri[3][2], 0.046f, 0.007f, 0.016f);
+        }
         // Distances are scaled by the smallest body scale, but along the view ray the squash is usually far milder
         stepScale_ = 1.0f / (scaleComp_ * length(Vec3{rayDirLocal_.x * invStXZ_, rayDirLocal_.y * invSqY_, rayDirLocal_.z * invStXZ_}));
 
@@ -925,19 +1029,44 @@ private:
             Vec3 q{pLoc.x * stXZ, pLoc.y * sqY, pLoc.z * stXZ};
             return localToCam_.mul(q) + rootOffsetCam_;
         };
+        // Exact 3D-projected rump anchor & backward jet axis so BOTH Nian's fire-jet and Shu's rainbow
+        // stay 100% attached to the bean's rump across full 360-degree turns (zero detachment or snapping!).
+        Vec3 trailAncCam = toCam(lerp3(pMid_, pRump_, 0.90f) + Vec3{0.0f, -0.04f, 0.0f});
+        trailAnchor_ = {trailAncCam.x, trailAncCam.y};
+        Vec3 backCam = localToCam_.mul(Vec3{0.0f, -0.04f, -1.0f});
+        float backLen = std::hypot(backCam.x, backCam.y);
+        if (backLen > 1e-4f) {
+            trailDir_ = {backCam.x / backLen, backCam.y / backLen};
+        } else {
+            trailDir_ = {0.0f, -1.0f};
+        }
+        trailPerp_ = {-trailDir_.y, trailDir_.x};
+        trailLenScale_ = lerpf(0.68f, 1.0f, clampf(backLen, 0.0f, 1.0f));
+        // Tuck cleanly behind body when running dead-straight toward camera (prevents fire sliver peeking beside horn!)
+        trailVis_ = smoothstep(-0.92f, -0.74f, backCam.z);
         float maxScale = std::max(sqY, stXZ);
 
         partSphCam_[0] = toCam(lerp3(Vec3{0.0f, 0.46f, -0.06f}, Vec3{0.0f, 0.85f, -0.04f}, longAmt_));
         partSphRad_[0] = lerpf(0.98f, 1.34f, longAmt_) * maxScale;
 
         partSphCam_[1] = toCam(hOff + Vec3{0.0f, 0.96f, 0.30f});
-        partSphRad_[1] = 0.72f * maxScale;
+        partSphRad_[1] = (isNian ? 0.84f : 0.72f) * maxScale;
 
-        partSphCam_[2] = toCam(rightBeadCenter_);
-        partSphRad_[2] = 0.28f * maxScale;
+        if (isNian) {
+            partSphCam_[2] = toCam(nianBeadCenter_);
+            partSphRad_[2] = 0.18f * maxScale;
+        } else {
+            partSphCam_[2] = toCam(rightBeadCenter_);
+            partSphRad_[2] = 0.28f * maxScale;
+        }
 
-        partSphCam_[3] = toCam(lerp3(Vec3{0.0f, 0.88f, -0.10f}, Vec3{0.0f, 0.95f, -0.34f}, longAmt_));
-        partSphRad_[3] = lerpf(0.60f, 0.90f, longAmt_) * maxScale;
+        if (isNian) {
+            partSphCam_[3] = toCam(lerp3(Vec3{0.0f, 0.82f, -0.18f}, Vec3{0.0f, 0.92f, -0.34f}, longAmt_));
+            partSphRad_[3] = lerpf(0.78f, 0.96f, longAmt_) * maxScale;
+        } else {
+            partSphCam_[3] = toCam(lerp3(Vec3{0.0f, 0.88f, -0.10f}, Vec3{0.0f, 0.95f, -0.34f}, longAmt_));
+            partSphRad_[3] = lerpf(0.60f, 0.90f, longAmt_) * maxScale;
+        }
 
         // Exact per-frame bounding sphere around all 4 feet (fixes Shock/SkidBrake splayed foot clipping!)
         Vec3 footCenter = (footC_[0] + footC_[1] + footC_[2] + footC_[3]) * 0.25f;
@@ -949,11 +1078,11 @@ private:
         partSphCam_[4] = toCam(footCenter);
         partSphRad_[4] = (footMaxR + 0.04f) * maxScale;
 
-        partSphCam_[5] = toCam(tailAnchor_ + tailBasis_.mul({0.0f, 0.14f, -0.22f}));
-        partSphRad_[5] = 0.48f * maxScale;
+        partSphCam_[5] = toCam(tailAnchor_ + tailBasis_.mul(isNian ? Vec3{0.0f, 0.18f, -0.24f} : Vec3{0.0f, 0.14f, -0.22f}));
+        partSphRad_[5] = (isNian ? 0.56f : 0.48f) * maxScale;
 
-        partSphCam_[6] = toCam(leftTagAnchor_ + tagDown * 0.20f);
-        partSphRad_[6] = 0.42f * maxScale;
+        partSphCam_[6] = toCam(leftTagAnchor_ + tagDown * (isNian ? 0.18f : 0.20f));
+        partSphRad_[6] = (isNian ? 0.44f : 0.42f) * maxScale;
 
         allSphereCam_ = toCam(lerp3(Vec3{0.0f, 0.56f, -0.08f}, Vec3{0.0f, 0.90f, -0.04f}, longAmt_));
         allSphereRad_ = lerpf(1.48f, 1.74f, longAmt_) * maxScale;
@@ -965,43 +1094,60 @@ private:
 
     // Scalar aux helpers (evaluated once per hit on horn/tail/tag to compute surface color patterns)
     float evalHornsSDF(const Vec3& q, float& outGradT) const {
-        float tL1 = 0.0f, tL2 = 0.0f;
-        float dLMain1 = sdTaperedCapsule(q, hornBaseL_, hornMidL_, 0.158f, 0.104f, &tL1);
-        float dLMain2 = sdTaperedCapsule(q, hornMidL_,  hornTipL_, 0.104f, 0.028f, &tL2);
+        const bool isNian = (bean_ == BeanId::Nian);
+        const float rB = isNian ? 0.172f : 0.158f;
+        const float rM = isNian ? 0.112f : 0.104f;
+        const float rT = isNian ? 0.032f : 0.028f;
+        const float rF0 = isNian ? 0.132f : 0.110f;
+        const float rF1 = isNian ? 0.030f : 0.036f;
+        const float forkU = isNian ? 0.16f : 0.32f;
+
+        float tL1 = 0.0f, tL2 = 0.0f, tLF = 0.0f;
+        float dLMain1 = sdTaperedCapsule(q, hornBaseL_, hornMidL_, rB, rM, &tL1);
+        float dLMain2 = sdTaperedCapsule(q, hornMidL_,  hornTipL_, rM, rT, &tL2);
         float dLMain  = smin(dLMain1, dLMain2, 0.042f);
         float tLMain  = (dLMain1 < dLMain2) ? (tL1 * 0.54f) : (0.54f + tL2 * 0.46f);
 
-        Vec3 forkL = lerp3(hornBaseL_, hornMidL_, 0.32f);
-        float dLFwd = sdTaperedCapsule(q, forkL, hornFwdL_, 0.110f, 0.036f);
-        float dL = smin(dLMain, dLFwd, 0.068f);
+        Vec3 forkL = lerp3(hornBaseL_, hornMidL_, forkU);
+        float dLFwd = sdTaperedCapsule(q, forkL, hornFwdL_, rF0, rF1, &tLF);
+        float dL = smin(dLMain, dLFwd, hornForkK_);
 
-        float tR1 = 0.0f, tR2 = 0.0f;
-        float dRMain1 = sdTaperedCapsule(q, hornBaseR_, hornMidR_, 0.158f, 0.104f, &tR1);
-        float dRMain2 = sdTaperedCapsule(q, hornMidR_,  hornTipR_, 0.104f, 0.028f, &tR2);
+        float tR1 = 0.0f, tR2 = 0.0f, tRF = 0.0f;
+        float dRMain1 = sdTaperedCapsule(q, hornBaseR_, hornMidR_, rB, rM, &tR1);
+        float dRMain2 = sdTaperedCapsule(q, hornMidR_,  hornTipR_, rM, rT, &tR2);
         float dRMain  = smin(dRMain1, dRMain2, 0.042f);
         float tRMain  = (dRMain1 < dRMain2) ? (tR1 * 0.54f) : (0.54f + tR2 * 0.46f);
 
-        Vec3 forkR = lerp3(hornBaseR_, hornMidR_, 0.32f);
-        float dRFwd = sdTaperedCapsule(q, forkR, hornFwdR_, 0.110f, 0.036f);
-        float dR = smin(dRMain, dRFwd, 0.068f);
+        Vec3 forkR = lerp3(hornBaseR_, hornMidR_, forkU);
+        float dRFwd = sdTaperedCapsule(q, forkR, hornFwdR_, rF0, rF1, &tRF);
+        float dR = smin(dRMain, dRFwd, hornForkK_);
 
         if (dL <= dR) {
-            outGradT = (dLFwd < dLMain - 0.015f) ? 0.0f : tLMain;
+            outGradT = (dLFwd < dLMain - 0.015f) ? (isNian ? tLF : 0.0f) : tLMain;
             return dL;
         } else {
-            outGradT = (dRFwd < dRMain - 0.015f) ? 0.0f : tRMain;
+            outGradT = (dRFwd < dRMain - 0.015f) ? (isNian ? tRF : 0.0f) : tRMain;
             return dR;
         }
     }
 
-    // Snug white cord collar + flat vermilion-red rectangular tag with analytic edge border parameter!
+    // Snug cord + flat rectangular talisman tag with analytic edge border parameter!
     void evalLeftTagSDF(const Vec3& q, float& outD, uint8_t& outMat, float& outEdge) const {
-        Vec3 pc = leftCordBasis_.mulT(q - leftCordCenter_);
-        float dCord = sdTorusY(pc, 0.144f, 0.018f);
+        float dCord = 1e6f;
+        if (bean_ == BeanId::Nian) {
+            Vec3 pa = q - nianCordCap_.a;
+            float h = clampf(dot(pa, nianCordCap_.ba) * nianCordCap_.inv, 0.0f, 1.0f);
+            dCord = length(pa - nianCordCap_.ba * h) - (nianCordCap_.ra + nianCordCap_.dr * h);
+        } else {
+            Vec3 pc = leftCordBasis_.mulT(q - leftCordCenter_);
+            dCord = sdTorusY(pc, 0.144f, 0.018f);
+        }
 
         Vec3 pt = leftTagBasis_.mulT(q - leftTagAnchor_);
-        pt.y += 0.232f;
-        float dTag = sdRoundBox(pt, {0.010f, 0.228f, 0.070f}, 0.005f);
+        const float halfY = (bean_ == BeanId::Nian) ? 0.188f : 0.228f;
+        const float halfZ = (bean_ == BeanId::Nian) ? 0.066f : 0.070f;
+        pt.y += (halfY + 0.004f);
+        float dTag = sdRoundBox(pt, {0.010f, halfY, halfZ}, 0.005f);
 
         if (dCord < dTag) {
             outD = dCord;
@@ -1010,20 +1156,24 @@ private:
         } else {
             outD = dTag;
             outMat = MAT_TAG;
-            // Distance inward from the 2D rectangular perimeter of the red fabric strip -> crisp AA border!
-            float edgeY = 0.233f - std::fabs(pt.y);
-            float edgeZ = 0.075f - std::fabs(pt.z);
+            // Distance inward from the 2D rectangular perimeter of the fabric strip -> crisp AA border!
+            float edgeY = (halfY + 0.005f) - std::fabs(pt.y);
+            float edgeZ = (halfZ + 0.005f) - std::fabs(pt.z);
             outEdge = std::min(edgeY, edgeZ);
         }
     }
 
     // Dorsal spike triangles {a, b, apex} as (z, y)
-    void spikeTriangles(Vec2 (&t)[3][3]) const {
+    void spikeTriangles(Vec2 (&t)[4][3]) const {
+        const bool isNian = (bean_ == BeanId::Nian);
         if (longAmt_ < 0.02f) {
             // Root Spike 1 base cleanly inside white crown (Y=0.68) so forward pitch never exposes bottom edge!
             t[0][0] = { 0.31f, 0.68f}; t[0][1] = {-0.07f, 0.70f}; t[0][2] = { 0.09f, 1.12f};
             t[1][0] = { 0.08f, 0.70f}; t[1][1] = {-0.35f, 0.64f}; t[1][2] = {-0.17f, 1.15f};
             t[2][0] = {-0.21f, 0.64f}; t[2][1] = {-0.62f, 0.50f}; t[2][2] = {-0.46f, 0.99f};
+            if (isNian) {
+                t[3][0] = {-0.50f, 0.52f}; t[3][1] = {-0.78f, 0.40f}; t[3][2] = {-0.68f, 0.76f};
+            }
         } else {
             const float L = longAmt_;
             t[0][0] = {lerpf( 0.32f, -0.22f, L), lerpf(0.77f, 1.42f, L)};
@@ -1035,26 +1185,17 @@ private:
             t[2][0] = {lerpf(-0.21f, -0.27f, L), lerpf(0.70f, 0.78f, L)};
             t[2][1] = {lerpf(-0.62f, -0.32f, L), lerpf(0.54f, 0.42f, L)};
             t[2][2] = {lerpf(-0.46f, -0.58f, L), lerpf(0.99f, 0.58f, L)};
+            if (isNian) {
+                t[3][0] = {lerpf(-0.50f, -0.24f, L), lerpf(0.52f, 0.46f, L)};
+                t[3][1] = {lerpf(-0.78f, -0.44f, L), lerpf(0.40f, 0.24f, L)};
+                t[3][2] = {lerpf(-0.68f, -0.54f, L), lerpf(0.76f, 0.34f, L)};
+            }
         }
     }
 
-    float evalTailCloudSDF(const Vec3& q, float& outSwirl) const {
+    // Analytic side-swirl pattern on the cloud/flame tail (all tail SDF geometry lives strictly in evalTail8!)
+    float evalTailSwirl(const Vec3& q) const {
         Vec3 pt = tailBasis_.mulT(q - tailAnchor_);
-
-        float dBelly = sdEllipsoid(pt - Vec3{0.0f, 0.03f, -0.13f}, {0.175f, 0.145f, 0.165f});
-        float dSweep1 = sdTaperedCapsule(pt, {0.0f, 0.05f, -0.14f}, {0.0f, 0.16f, -0.32f}, 0.135f, 0.095f);
-        float dSweep2 = sdTaperedCapsule(pt, {0.0f, 0.16f, -0.32f}, {0.0f, 0.30f, -0.39f}, 0.095f, 0.048f);
-        float dSweep3 = sdTaperedCapsule(pt, {0.0f, 0.30f, -0.39f}, {0.0f, 0.34f, -0.29f}, 0.048f, 0.022f);
-        float dSweep  = smin(smin(dSweep1, dSweep2, 0.055f), dSweep3, 0.040f);
-        float dLowCurl = sdEllipsoid(pt - Vec3{0.0f, -0.02f, -0.26f}, {0.135f, 0.095f, 0.110f});
-
-        Vec3 symPt{std::fabs(pt.x), pt.y, pt.z};
-        float dPetal = sdEllipsoid(symPt - Vec3{0.105f, 0.060f, -0.18f}, {0.095f, 0.105f, 0.125f});
-
-        float d = smin(dBelly, dSweep, 0.065f);
-        d = smin(d, dLowCurl, 0.055f);
-        d = smin(d, dPetal, 0.055f);
-
         Vec2 sc{pt.z - (-0.175f), pt.y - 0.075f};
         float sr = length(sc);
         float sa = std::atan2(sc.y, sc.x);
@@ -1063,11 +1204,12 @@ private:
         float dSp2 = std::fabs(sr - (spiralR + 0.125f));
         float dSp = std::min(dSp1, dSp2);
         float sideVis = smoothstep(0.05f, 0.12f, std::fabs(pt.x));
-        outSwirl = (1.0f - smoothstep(0.009f, 0.023f, dSp))
-                 * smoothstep(0.022f, 0.048f, sr)
-                 * (1.0f - smoothstep(0.125f, 0.155f, sr))
-                 * sideVis;
-        return d;
+        float swLo = (bean_ == BeanId::Nian) ? 0.013f : 0.009f;
+        float swHi = (bean_ == BeanId::Nian) ? 0.028f : 0.023f;
+        return (1.0f - smoothstep(swLo, swHi, dSp))
+             * smoothstep(0.022f, 0.048f, sr)
+             * (1.0f - smoothstep(0.125f, 0.155f, sr))
+             * sideVis;
     }
 
     // 1-call SIMD 3-tap forward-difference normal evaluated ONLY on the requested part
@@ -1105,8 +1247,8 @@ private:
         return d * F8(0.94f);
     }
 
-    static F8 evalHorn8(const V8& q, const Capsule8* c) {
-        return smin8(smin8(c[0].dist(q), c[1].dist(q), 0.042f), c[2].dist(q), 0.068f);
+    F8 evalHorn8(const V8& q, const Capsule8* c) const {
+        return smin8(smin8(c[0].dist(q), c[1].dist(q), 0.042f), c[2].dist(q), hornForkK_);
     }
 
     F8 evalFeet8(const V8& q) const {
@@ -1121,15 +1263,27 @@ private:
         F8 d = smin8(sdEllipsoid8(pt - Vec3{0.0f, 0.03f, -0.13f}, {0.175f, 0.145f, 0.165f}), dSweep, 0.065f);
         d = smin8(d, sdEllipsoid8(pt - Vec3{0.0f, -0.02f, -0.26f}, {0.135f, 0.095f, 0.110f}), 0.055f);
         V8 sym{abs8(pt.x), pt.y, pt.z};
-        return smin8(d, sdEllipsoid8(sym - Vec3{0.105f, 0.060f, -0.18f}, {0.095f, 0.105f, 0.125f}), 0.055f);
+        d = smin8(d, sdEllipsoid8(sym - Vec3{0.105f, 0.060f, -0.18f}, {0.095f, 0.105f, 0.125f}), 0.055f);
+        if (bean_ == BeanId::Nian) {
+            // Secondary up-back flame peak matching Nian Bean's 2-lobed crimson flame tuft!
+            d = smin8(d, nianTailFlame_.dist(pt), 0.050f);
+        }
+        return d;
     }
 
     F8 evalCord8(const V8& q) const {
+        if (bean_ == BeanId::Nian) {
+            return nianCordCap_.dist(q);
+        }
         return sdTorusY8(mulT8(leftCordBasis_, q - leftCordCenter_), 0.144f, 0.018f);
     }
 
     F8 evalTag8(const V8& q) const {
         V8 pt = mulT8(leftTagBasis_, q - leftTagAnchor_);
+        if (bean_ == BeanId::Nian) {
+            pt.y = pt.y + F8(0.192f);
+            return sdRoundBox8(pt, {0.010f, 0.188f, 0.066f}, 0.005f);
+        }
         pt.y = pt.y + F8(0.232f);
         return sdRoundBox8(pt, {0.010f, 0.228f, 0.070f}, 0.005f);
     }
@@ -1139,8 +1293,17 @@ private:
         switch (part) {
             case 0:  d = evalBody8(q); break;
             case 1:  d = min8(evalHorn8(q, hornCap_[0]), evalHorn8(q, hornCap_[1])); break;
-            case 2:  d = sdBeadRing13x8(mulT8(rightBeadBasis_, q - rightBeadCenter_), 0.170f, 0.048f); break;
-            case 3:  d = min8(min8(spike_[0].dist(q), spike_[1].dist(q)), spike_[2].dist(q)); break;
+            case 2:
+                if (bean_ == BeanId::Nian) {
+                    d = sdEllipsoid8(q - nianBeadCenter_, {0.088f, 0.082f, 0.088f});
+                } else {
+                    d = sdBeadRing13x8(mulT8(rightBeadBasis_, q - rightBeadCenter_), 0.170f, 0.048f);
+                }
+                break;
+            case 3:
+                d = min8(min8(spike_[0].dist(q), spike_[1].dist(q)), spike_[2].dist(q));
+                if (numSpikes_ > 3) d = min8(d, spike_[3].dist(q));
+                break;
             case 4:  d = evalFeet8(q); break;
             case 5:  d = evalTail8(q); break;
             default: d = min8(evalCord8(q), evalTag8(q)); break;
@@ -1465,7 +1628,7 @@ private:
             if (h.mat == MAT_HORN) {
                 evalHornsSDF(ql, h.aux);
             } else if (h.mat == MAT_TAIL) {
-                evalTailCloudSDF(ql, h.aux);
+                h.aux = evalTailSwirl(ql);
             } else if (h.mat == MAT_TAG) {
                 float d; uint8_t m;
                 evalLeftTagSDF(ql, d, m, h.aux);
@@ -1525,7 +1688,8 @@ private:
 
     Color3 evalBodyAlbedo(const Vec3& pLocal, const Vec3& nLocal, float aaWorld) const {
         Vec3 q{pLocal.x * invStXZ_, pLocal.y * invSqY_, pLocal.z * invStXZ_};
-        Color3 col = COL_BODY_BASE;
+        const bool isNian = (bean_ == BeanId::Nian);
+        Color3 col = isNian ? COL_NIAN_BODY_BASE : COL_BODY_BASE;
 
         // 1. FRONT FACE DECALS
         Vec3 qh = q - pHead_;
@@ -1545,21 +1709,30 @@ private:
                 col = lerpColor(col, COL_BLUSH, ba);
             }
 
-            // 2 Cool Silver-Grey Oval Dot Eyebrows (raised nicely to balance forehead!)
+            // 2 Oval Dot Eyebrows (Shu: cool silver-grey horizontal; Nian: tilted \ / cinnabar red!)
             {
-                float browY = 0.39f;
-                if (pose_.expr == FaceExpr::Happy)  browY = 0.43f;
-                if (pose_.expr == FaceExpr::Shock)  browY = 0.44f;
-                if (pose_.expr == FaceExpr::Pounce) browY = 0.34f;
+                float browY = isNian ? 0.43f : 0.39f;
+                if (pose_.expr == FaceExpr::Happy)  browY = isNian ? 0.44f : 0.43f;
+                if (pose_.expr == FaceExpr::Shock)  browY = isNian ? 0.45f : 0.44f;
+                if (pose_.expr == FaceExpr::Pounce) browY = isNian ? 0.35f : 0.34f;
                 if (pose_.expr == FaceExpr::Sleep)  browY = 0.29f;
-                else if (pose_.expr == FaceExpr::Default) browY = lerpf(0.29f, 0.39f, pose_.eyeOpen);
+                else if (pose_.expr == FaceExpr::Default) browY = lerpf(0.29f, isNian ? 0.43f : 0.39f, pose_.eyeOpen);
 
-                Vec2 bp{(std::fabs(fx) - 0.36f) / 0.122f, (fy - browY) / 0.078f};
+                float bx = std::fabs(fx) - 0.36f;
+                float by = fy - browY;
+                if (isNian && pose_.expr != FaceExpr::Sleep && pose_.expr != FaceExpr::Shock && pose_.expr != FaceExpr::Happy) {
+                    // Tilt ~17 deg inward-downward (\ /) for Nian's signature smug brow (disabled on Shock/Happy/Sleep)!
+                    constexpr float ct = 0.956f, st = 0.292f;
+                    float rx = bx * ct + by * st;
+                    float ry = -bx * st + by * ct;
+                    bx = rx; by = ry;
+                }
+                Vec2 bp{bx / 0.122f, by / 0.078f};
                 float dBrow = (length(bp) - 1.0f) * 0.092f;
                 float fillA = (1.0f - smoothstep(-aa, aa, dBrow)) * faceFade;
                 float rimA  = (1.0f - smoothstep(0.0f, aa + 0.015f, std::fabs(dBrow))) * faceFade;
-                col = lerpColor(col, COL_BROW_FILL, fillA);
-                col = lerpColor(col, COL_BROW_EDGE, rimA * 0.88f);
+                col = lerpColor(col, isNian ? COL_NIAN_BROW_FILL : COL_BROW_FILL, fillA);
+                col = lerpColor(col, isNian ? COL_NIAN_BROW_EDGE : COL_BROW_EDGE, rimA * 0.88f);
             }
 
             float ax = std::fabs(fx);
@@ -1568,34 +1741,40 @@ private:
 
             switch (pose_.expr) {
                 case FaceExpr::Default: {
-                    // Balanced cute ratio (W:H ≈ 0.88:1): top lid raised to +0.135 while bottom (-0.367) stays level with ω mouth (-0.380)!
                     float open01 = clampf(pose_.eyeOpen, 0.0f, 1.0f);
-                    const float halfW = 0.195f;
-                    const float botCapCenterY = -0.172f; // Rounded bottom = -0.172 - 0.195 = -0.367!
-                    const float topOpenY = 0.135f;
+                    const float halfW = isNian ? 0.186f : 0.195f;
+                    const float botCapCenterY = isNian ? -0.190f : -0.172f;
+                    const float topOpenY = isNian ? 0.182f : 0.135f;
                     const float topClosedY = -0.235f;
                     float curTopY = lerpf(topClosedY, topOpenY, open01);
+                    // Nian's iconic taller smug eyes + sharp inward-slanted (\ /) upper eyelid!
+                    const float lidSlope = isNian ? (0.37f * open01) : 0.0f;
 
                     if (open01 > 0.08f) {
-                        float dCap = sdSeg2D({ex, ey}, {0.0f, topOpenY + 0.04f}, {0.0f, botCapCenterY}) - halfW;
-                        float dEyeShape = std::max(dCap, ey - curTopY);
+                        float capTopPad = isNian ? 0.12f : 0.04f;
+                        float dCap = sdSeg2D({ex, ey}, {0.0f, topOpenY + capTopPad}, {0.0f, botCapCenterY}) - halfW;
+                        float dClip = (ey - (curTopY + lidSlope * ex)) / std::sqrt(1.0f + lidSlope * lidSlope);
+                        float dEyeShape = std::max(dCap, dClip);
 
                         float eyeFillA = (1.0f - smoothstep(-aa, aa, dEyeShape)) * faceFade;
-                        col = lerpColor(col, COL_EYE_SAGE, eyeFillA);
+                        col = lerpColor(col, isNian ? COL_NIAN_EYE_LILAC : COL_EYE_SAGE, eyeFillA);
 
                         float dOutline = std::fabs(dEyeShape) - 0.019f;
                         float outA = (1.0f - smoothstep(-aa, aa, dOutline)) * faceFade;
                         col = lerpColor(col, COL_INK_DARK, outA);
                     }
 
-                    // Bold overhanging upper eyelid bar smoothly descends & curves gently as eye closes!
-                    float archAmt = lerpf(0.055f, -0.028f, open01);
+                    // Bold overhanging upper eyelid bar smoothly descends & slants with crisp outer wing for Nian!
+                    float archAmt = isNian ? lerpf(0.015f, -0.008f, open01) : lerpf(0.055f, -0.028f, open01);
                     float arch = archAmt * (ex * ex) / (halfW * halfW);
-                    float lidHalfW = halfW + lerpf(0.030f, 0.055f, open01);
-                    float lidThick = lerpf(0.032f, 0.042f, open01);
-                    float dLid = sdSeg2D({ex, ey - arch}, {-lidHalfW, curTopY + 0.008f}, {lidHalfW, curTopY + 0.008f}) - lidThick;
-                    float lidA = (1.0f - smoothstep(-aa, aa, dLid)) * faceFade;
-                    col = lerpColor(col, COL_INK_DARK, lidA);
+                    float lidInW  = halfW + (isNian ? 0.030f : lerpf(0.030f, 0.055f, open01));
+                    float lidOutW = halfW + (isNian ? lerpf(0.035f, 0.074f, open01) : lerpf(0.030f, 0.055f, open01));
+                    float lidThick = lerpf(0.032f, isNian ? 0.043f : 0.042f, open01);
+                    Vec2 lidA{-lidInW,  curTopY + 0.008f - lidSlope * lidInW};
+                    Vec2 lidB{ lidOutW, curTopY + 0.008f + lidSlope * lidOutW};
+                    float dLid = sdSeg2D({ex, ey - arch}, lidA, lidB) - lidThick;
+                    float lidAlpha = (1.0f - smoothstep(-aa, aa, dLid)) * faceFade;
+                    col = lerpColor(col, COL_INK_DARK, lidAlpha);
                     break;
                 }
                 case FaceExpr::Blink: {
@@ -1630,13 +1809,15 @@ private:
                     break;
                 }
                 case FaceExpr::Sleep: {
-                    float dArc = sdArc2D({ex, ey}, {0.0f, -0.02f}, 0.24f, -0.70f * PI, -0.30f * PI) - 0.032f;
+                    float dArc = isNian
+                        ? (sdArc2D({ex, ey}, {0.0f, -0.04f}, 0.205f, -0.80f * PI, -0.20f * PI) - 0.034f)
+                        : (sdArc2D({ex, ey}, {0.0f, -0.02f}, 0.24f,  -0.70f * PI, -0.30f * PI) - 0.032f);
                     col = lerpColor(col, COL_INK_DARK, (1.0f - smoothstep(-aa, aa, dArc)) * faceFade);
                     break;
                 }
             }
 
-            // Mouth (aligned cleanly with shortened eye bottom at fy ≈ -0.38!)
+            // Mouth (aligned cleanly with eye bottom at fy ≈ -0.38!)
             if (pose_.expr == FaceExpr::Happy) {
                 float dTongue = length(Vec2{fx / 0.150f, (fy - (-0.39f)) / 0.165f}) - 1.0f;
                 float belowLip = 1.0f - smoothstep(-0.30f - aa, -0.30f + aa, fy);
@@ -1645,6 +1826,12 @@ private:
                 col = lerpColor(col, COL_INK_DARK, (1.0f - smoothstep(-aa, aa, dMouthOut)) * belowLip * faceFade);
                 float dW = sdArc2D({ax, fy}, {0.100f, -0.255f}, 0.100f, -0.92f * PI, -0.08f * PI) - 0.025f;
                 col = lerpColor(col, COL_INK_DARK, (1.0f - smoothstep(-aa, aa, dW)) * faceFade);
+                if (isNian) {
+                    // Mischievous cute white cat fang drawn cleanly right below the upper ω lip!
+                    float dFang = sdTriangle2D({fx, fy}, {0.052f, -0.338f}, {0.126f, -0.332f}, {0.090f, -0.440f});
+                    col = lerpColor(col, COL_BODY_LIT, (1.0f - smoothstep(-aa, aa, dFang)) * faceFade);
+                    col = lerpColor(col, COL_INK_DARK, (1.0f - smoothstep(-aa, aa, std::fabs(dFang) - 0.014f)) * faceFade * 0.90f);
+                }
             } else if (pose_.expr == FaceExpr::Shock) {
                 float dTri = sdTriangle2D({fx, fy}, {0.0f, -0.24f}, {-0.130f, -0.45f}, {0.130f, -0.45f});
                 col = lerpColor(col, COL_TONGUE, (1.0f - smoothstep(-aa, aa, dTri)) * faceFade);
@@ -1653,11 +1840,59 @@ private:
                 // Bottom of ω arc = -0.292 - 0.088 = -0.380 -> LEVEL WITH eye bottom (-0.372)!
                 float dW = sdArc2D({ax, fy}, {0.088f, -0.292f}, 0.088f, -0.92f * PI, -0.10f * PI) - 0.022f;
                 col = lerpColor(col, COL_INK_DARK, (1.0f - smoothstep(-aa, aa, dW)) * faceFade);
+                if (isNian && pose_.expr == FaceExpr::Sleep) {
+                    // Cute glossy cyan drool trickle & drop on Nian's sleeping face (Ref 171539)!
+                    float dLine = sdSeg2D({fx, fy}, {0.125f, -0.355f}, {0.145f, -0.468f}) - 0.024f;
+                    float dDrop = length(Vec2{(fx - 0.148f) / 0.056f, (fy - (-0.492f)) / 0.064f}) - 1.0f;
+                    float dDrool = std::min(dLine, dDrop * 0.056f);
+                    float dFill = (1.0f - smoothstep(-aa, aa, dDrool)) * faceFade;
+                    float dRim  = (1.0f - smoothstep(-aa, aa, std::fabs(dDrool) - 0.018f)) * faceFade;
+                    float dSpec = (1.0f - smoothstep(-aa, aa, length(Vec2{fx - 0.132f, fy - (-0.478f)}) - 0.018f)) * faceFade;
+                    col = lerpColor(col, COL_NIAN_DROOL, dFill * 0.95f);
+                    col = lerpColor(col, COL_BODY_LIT, dSpec * 0.78f);
+                    col = lerpColor(col, COL_INK_DARK, dRim * 0.90f);
+                }
             }
         }
 
-        // 2. SYMMETRICAL 5-SQUARE GREY CHECKERBOARD "X"
-        if (std::fabs(nLocal.x) > 0.34f) {
+        // 2. SYMMETRICAL FLANK MARKINGS
+        if (isNian) {
+            // Nian Bean: continuous wrap-around forward-leaning cinnabar-red sash + crisp white 回纹 on flanks (Ref 171528/171550)!
+            if (q.y > 0.07f && q.z < 0.08f) {
+                float centerZ = lerpf(-0.33f, -0.04f, longAmt_);
+                float centerY = lerpf( 0.41f,  0.56f, longAmt_);
+                // MINUS sign tilts top forward toward mid-back, sweeping back down toward hind legs!
+                float u = (q.z - centerZ) - (q.y - centerY) * lerpf(0.20f, 0.0f, longAmt_);
+                float v = (q.y - centerY);
+                const float sashHalfW = 0.145f;
+                const float sashHalfH = lerpf(0.95f, 0.24f, longAmt_);
+                if (std::fabs(u) < sashHalfW + 0.03f && std::fabs(v) < sashHalfH + 0.03f) {
+                    float aa = std::max(0.008f, aaWorld * 1.40f);
+                    float dSash = std::max(std::fabs(u) - sashHalfW, std::fabs(v) - sashHalfH);
+                    float sashA = 1.0f - smoothstep(-aa, aa, dSash);
+                    if (sashA > 0.005f) {
+                        // Gate crisp bolder white 回纹 square-spiral cleanly to both flanks
+                        float flankVis = smoothstep(0.28f, 0.48f, std::fabs(nLocal.x));
+                        float whiteCutA = 0.0f;
+                        if (flankVis > 0.005f && std::fabs(v) < 0.22f) {
+                            Vec2 p{u, v};
+                            float d1 = sdSeg2D(p, {-0.092f, -0.132f}, {-0.092f,  0.132f});
+                            float d2 = sdSeg2D(p, {-0.092f,  0.132f}, { 0.092f,  0.132f});
+                            float d3 = sdSeg2D(p, { 0.092f,  0.132f}, { 0.092f, -0.132f});
+                            float d4 = sdSeg2D(p, { 0.092f, -0.132f}, {-0.030f, -0.132f});
+                            float d5 = sdSeg2D(p, {-0.030f, -0.132f}, {-0.030f,  0.052f});
+                            float d6 = sdSeg2D(p, {-0.030f,  0.052f}, { 0.036f,  0.052f});
+                            float d7 = sdSeg2D(p, { 0.036f,  0.052f}, { 0.036f, -0.042f});
+                            float dCut = std::min({d1, d2, d3, d4, d5, d6, d7}) - 0.022f;
+                            whiteCutA = (1.0f - smoothstep(-aa, aa, dCut)) * flankVis;
+                        }
+                        Color3 sashCol = lerpColor(COL_NIAN_SASH_RED, COL_NIAN_BODY_BASE, whiteCutA);
+                        col = lerpColor(col, sashCol, sashA);
+                    }
+                }
+            }
+        } else if (std::fabs(nLocal.x) > 0.34f) {
+            // Shu Bean: symmetrical 5-square grey rice-paddy checkerboard "X"
             float centerZ = lerpf(-0.18f, -0.02f, longAmt_);
             float centerY = lerpf( 0.44f,  0.62f, longAmt_);
             float u = (q.z - centerZ);
@@ -1693,56 +1928,107 @@ private:
     Color3 shadeHit(const RayHit& h, float aaWorld, bool computeAO) const {
         Color3 base, lit, shad;
         bool isGlossyBead = false;
+        const bool isNian = (bean_ == BeanId::Nian);
 
         switch (h.mat) {
             case MAT_BODY: {
                 base = evalBodyAlbedo(h.posLocal, h.normalLoc, aaWorld);
-                lit  = lerpColor(base, COL_BODY_LIT, 0.35f);
                 float lum = base.r * 0.3f + base.g * 0.59f + base.b * 0.11f;
                 if (lum < 0.35f) return base;
-                shad = base * Color3{0.855f, 0.885f, 0.915f};
+                if (isNian) {
+                    // Keep crimson wrap-around sash & red brows rich cinnabar under sunlit highlights (no chalky salmon washout!)
+                    float redC = clampf((base.r - base.b) * 2.2f, 0.0f, 1.0f);
+                    lit  = lerpColor(lerpColor(base, COL_BODY_LIT, 0.35f), COL_NIAN_RED_LIT,  redC);
+                    shad = lerpColor(base * Color3{0.895f, 0.870f, 0.850f}, COL_NIAN_RED_SHAD, redC * 0.80f);
+                } else {
+                    lit  = lerpColor(base, COL_BODY_LIT, 0.35f);
+                    shad = base * Color3{0.855f, 0.885f, 0.915f};
+                }
                 break;
             }
             case MAT_HORN: {
-                float g = clampf(h.aux, 0.0f, 1.0f);
-                if (g < 0.54f) {
-                    base = COL_YEL_BASE; lit = COL_YEL_LIT; shad = COL_YEL_SHAD;
-                } else if (g < 0.68f) {
-                    float t = smoothstep(0.54f, 0.68f, g);
-                    base = lerpColor(COL_YEL_BASE, COL_HORN_MID, t);
-                    lit  = lerpColor(COL_YEL_LIT,  COL_HORN_BLIT, t * 0.7f);
-                    shad = lerpColor(COL_YEL_SHAD, COL_HORN_BSHAD, t * 0.6f);
+                if (isNian) {
+                    // Canonical cinnabar-red horns with a subtle warm fiery highlight toward the tips
+                    float tipGlow = smoothstep(0.55f, 0.95f, clampf(h.aux, 0.0f, 1.0f)) * 0.25f;
+                    base = lerpColor(COL_NIAN_RED_BASE, Color3::fromHex(0xE85A34), tipGlow);
+                    lit  = COL_NIAN_RED_LIT;
+                    shad = COL_NIAN_RED_SHAD;
                 } else {
-                    float t = smoothstep(0.68f, 0.82f, g);
-                    base = lerpColor(COL_HORN_MID, COL_HORN_BLUE, t);
-                    lit  = lerpColor(COL_HORN_MID, COL_HORN_BLIT, t);
-                    shad = COL_HORN_BSHAD;
+                    float g = clampf(h.aux, 0.0f, 1.0f);
+                    if (g < 0.54f) {
+                        base = COL_YEL_BASE; lit = COL_YEL_LIT; shad = COL_YEL_SHAD;
+                    } else if (g < 0.68f) {
+                        float t = smoothstep(0.54f, 0.68f, g);
+                        base = lerpColor(COL_YEL_BASE, COL_HORN_MID, t);
+                        lit  = lerpColor(COL_YEL_LIT,  COL_HORN_BLIT, t * 0.7f);
+                        shad = lerpColor(COL_YEL_SHAD, COL_HORN_BSHAD, t * 0.6f);
+                    } else {
+                        float t = smoothstep(0.68f, 0.82f, g);
+                        base = lerpColor(COL_HORN_MID, COL_HORN_BLUE, t);
+                        lit  = lerpColor(COL_HORN_MID, COL_HORN_BLIT, t);
+                        shad = COL_HORN_BSHAD;
+                    }
                 }
                 break;
             }
             case MAT_BEAD:
-                base = COL_BEAD_BASE; lit = COL_BEAD_LIT; shad = COL_BEAD_SHAD;
+                if (isNian) {
+                    base = COL_NIAN_BEAD_BASE; lit = COL_NIAN_BEAD_LIT; shad = COL_NIAN_BEAD_SHAD;
+                } else {
+                    base = COL_BEAD_BASE; lit = COL_BEAD_LIT; shad = COL_BEAD_SHAD;
+                }
                 isGlossyBead = true;
                 break;
             case MAT_CORD:
-                base = COL_CORD_BASE; lit = COL_CORD_LIT; shad = COL_CORD_SHAD;
+                if (isNian) {
+                    base = COL_NIAN_CORD_BASE; lit = COL_NIAN_CORD_LIT; shad = COL_OUTLINE;
+                } else {
+                    base = COL_CORD_BASE; lit = COL_CORD_LIT; shad = COL_CORD_SHAD;
+                }
                 break;
             case MAT_TAG:
-                base = COL_TAG_BASE; lit = COL_TAG_LIT; shad = COL_TAG_SHAD;
+                if (isNian) {
+                    // Two-tone talisman tag: warm gold top ~36% + cinnabar red bottom ~64%!
+                    Vec3 q{h.posLocal.x * invStXZ_, h.posLocal.y * invSqY_, h.posLocal.z * invStXZ_};
+                    Vec3 pt = leftTagBasis_.mulT(q - leftTagAnchor_);
+                    pt.y += 0.192f;
+                    float splitW = std::max(0.010f, aaWorld * 1.4f);
+                    float goldFrac = smoothstep(0.052f - splitW, 0.052f + splitW, pt.y);
+                    base = lerpColor(COL_NIAN_RED_BASE, COL_NIAN_GOLD_BASE, goldFrac);
+                    lit  = lerpColor(COL_NIAN_RED_LIT,  COL_NIAN_GOLD_LIT,  goldFrac);
+                    shad = lerpColor(COL_NIAN_RED_SHAD, COL_NIAN_GOLD_SHAD, goldFrac);
+                    // Crisp dark dividing line between gold top and red bottom
+                    float divLine = 1.0f - smoothstep(0.0f, splitW * 1.15f, std::fabs(pt.y - 0.052f));
+                    base = lerpColor(base, COL_OUTLINE, divLine * 0.55f);
+                } else {
+                    base = COL_TAG_BASE; lit = COL_TAG_LIT; shad = COL_TAG_SHAD;
+                }
                 break;
             case MAT_SPIKE:
             case MAT_FOOT:
-                base = COL_YEL_BASE; lit = COL_YEL_LIT; shad = COL_YEL_SHAD;
+                if (isNian) {
+                    base = COL_NIAN_RED_BASE; lit = COL_NIAN_RED_LIT; shad = COL_NIAN_RED_SHAD;
+                } else {
+                    base = COL_YEL_BASE; lit = COL_YEL_LIT; shad = COL_YEL_SHAD;
+                }
                 break;
             case MAT_TAIL:
-                base = COL_TAIL_BASE; lit = COL_TAIL_LIT; shad = COL_TAIL_SHAD;
-                if (h.aux > 0.02f) {
-                    base = lerpColor(base, COL_TAIL_SWIRL, h.aux * 0.90f);
-                    lit  = lerpColor(lit,  COL_TAIL_SHAD,  h.aux * 0.80f);
+                if (isNian) {
+                    base = COL_NIAN_TAIL_BASE; lit = COL_NIAN_TAIL_LIT; shad = COL_NIAN_TAIL_SHAD;
+                    if (h.aux > 0.02f) {
+                        base = lerpColor(base, COL_NIAN_TAIL_SWRL, h.aux * 0.90f);
+                        lit  = lerpColor(lit,  COL_NIAN_TAIL_SHAD, h.aux * 0.80f);
+                    }
+                } else {
+                    base = COL_TAIL_BASE; lit = COL_TAIL_LIT; shad = COL_TAIL_SHAD;
+                    if (h.aux > 0.02f) {
+                        base = lerpColor(base, COL_TAIL_SWIRL, h.aux * 0.90f);
+                        lit  = lerpColor(lit,  COL_TAIL_SHAD,  h.aux * 0.80f);
+                    }
                 }
                 break;
             default:
-                return COL_BODY_BASE;
+                return isNian ? COL_NIAN_BODY_BASE : COL_BODY_BASE;
         }
 
         float ndl = dot(h.normalLoc, lightDirLocal_);
@@ -1813,17 +2099,95 @@ private:
         return clampf(a, 0.0f, 0.28f);
     }
 
-    float evalRainbowTrail(float cx, float cy, const ShuPose& pose, Color3& outCol) const {
-        float dirX = -std::sin(pose.yaw);
-        if (std::fabs(dirX) < 0.15f) dirX = -1.0f;
-        dirX = dirX > 0.0f ? 1.0f : -1.0f;
+    float evalRainbowTrail(float cx, float cy, const ShuPose& pose, bool stickerBorder, Color3& outCol) const {
+        if (trailVis_ <= 0.01f) return 0.0f;
+        // Evaluate in exact 3D-projected rump frame (isotropic camera units, foreshortened smoothly along trailDir_)
+        Vec2 d{cx - trailAnchor_.x, cy - trailAnchor_.y};
+        float lx = dot(d, trailDir_);
+        float ly = dot(d, trailPerp_);
+        const float L = trailLenScale_;
 
-        float tx = (cx - dirX * 0.15f) * dirX;
-        if (tx < 0.0f || tx > 1.25f) return 0.0f;
+        if (bean_ == BeanId::Nian) {
+            // Cel-shaded cartoon dragon fire-jet (喷火推进) anchored inside Nian's 3D rump!
+            if (lx < -0.14f || lx > 1.04f * L + 0.08f || std::fabs(ly) > 0.52f) return 0.0f;
 
-        float wave = 0.06f * std::sin(tx * 7.5f - pose.fxPhase * 14.0f);
-        float ty = cy - (0.38f + pose.bounceY * 0.7f + wave);
-        float halfBand = 0.24f;
+            float aa = invPxPerUnit_ * 1.4f;
+            float ph = pose.fxPhase * 19.0f;
+            float s1 = std::sin(ph), c1 = std::cos(ph * 0.85f);
+            float s2 = std::sin(ph * 1.35f + 1.1f), c2 = std::cos(ph * 1.20f + 0.6f);
+            float s3 = std::sin(ph * 1.55f + 2.4f);
+
+            // Outer billowing fire-blast silhouette starting inside rump (lx=0) so zero gap can ever appear!
+            Vec2 lp{lx, ly};
+            float dBelly = sdTaperedSeg2D(lp, {0.00f, 0.00f}, {0.46f * L, 0.01f + 0.025f * s1}, 0.175f, 0.242f);
+            float dLance = sdTaperedSeg2D(lp, {0.38f * L, 0.01f + 0.02f * s1},
+                                          {(0.88f + 0.06f * s2) * L, 0.04f + 0.055f * c1}, 0.210f, 0.016f);
+            float dJet   = smin(dBelly, dLance, 0.072f);
+
+            float dUp1   = sdTaperedSeg2D(lp, {0.26f * L,  0.10f}, {(0.65f + 0.06f * c2) * L,  0.31f + 0.045f * s2}, 0.114f, 0.014f);
+            float dLow1  = sdTaperedSeg2D(lp, {0.28f * L, -0.09f}, {(0.68f + 0.05f * s1) * L, -0.25f + 0.040f * c2}, 0.104f, 0.014f);
+            float dUp2   = sdTaperedSeg2D(lp, {0.52f * L,  0.07f}, {(0.90f + 0.06f * s3) * L,  0.22f + 0.045f * c1}, 0.078f, 0.012f);
+            float dLicks = std::min({dUp1, dLow1, dUp2});
+            float dFlame = smin(dJet, dLicks, 0.046f);
+            float ripple = 0.015f * std::sin(lx * 14.0f - ph * 1.4f)
+                         * smoothstep(0.16f * L, 0.38f * L, lx) * (1.0f - smoothstep(0.78f * L, 0.96f * L, lx));
+            dFlame -= ripple;
+
+            // Mid molten-orange nested flame layer
+            float dMidMain = sdTaperedSeg2D(lp, {0.02f, 0.00f}, {(0.76f + 0.05f * s2) * L, 0.025f + 0.035f * c1}, 0.145f, 0.018f);
+            float dMidUp   = sdTaperedSeg2D(lp, {0.24f * L,  0.06f}, {(0.52f + 0.04f * c2) * L,  0.20f + 0.030f * s2}, 0.076f, 0.012f);
+            float dMidLow  = sdTaperedSeg2D(lp, {0.26f * L, -0.05f}, {(0.55f + 0.04f * s1) * L, -0.16f + 0.025f * c2}, 0.070f, 0.012f);
+            float dMid     = smin(dMidMain, std::min(dMidUp, dMidLow), 0.038f);
+
+            // Superheated golden & white-hot thruster core
+            float dGold = sdTaperedSeg2D(lp, {0.04f, 0.00f}, {(0.63f + 0.04f * s1) * L, 0.01f + 0.02f * c1}, 0.118f, 0.016f);
+            float dHot  = sdTaperedSeg2D(lp, {0.06f, 0.00f}, {(0.45f + 0.025f * s2) * L, 0.00f}, 0.084f, 0.014f);
+
+            // 4 detached flying cartoon fire-sparks streaming backward along trailDir_!
+            float dSparks = 1e5f;
+            float dSparkCore = 1e5f;
+            for (int i = 0; i < 4; ++i) {
+                float u = std::fmod(pose.fxPhase * 2.4f + i * 0.25f, 1.0f);
+                float sx = lerpf(0.54f, 0.93f, u) * L;
+                float sy = ((i & 1) ? 0.23f : -0.19f) + ((i < 2) ? 0.09f : -0.04f) * u
+                         + 0.045f * std::sin(u * TAU + i * 1.7f);
+                float sr = lerpf(0.050f, 0.015f, u);
+                float ds = sdTaperedSeg2D(lp, {sx - sr * 0.85f, sy}, {sx + sr * 0.85f, sy + sr * 0.25f}, sr, sr * 0.55f);
+                dSparks = std::min(dSparks, ds);
+                dSparkCore = std::min(dSparkCore, ds + sr * 0.42f);
+            }
+
+            float dAll = std::min(dFlame, dSparks);
+            const float stickPad = stickerBorder ? 0.034f : 0.015f;
+            float outA = 1.0f - smoothstep(-aa, aa, dAll - stickPad);
+            if (outA <= 0.01f) return 0.0f;
+
+            float inkA   = 1.0f - smoothstep(-aa, aa, dAll - 0.015f);
+            float redA   = 1.0f - smoothstep(-aa, aa, dFlame);
+            float orgA   = 1.0f - smoothstep(-aa, aa, dMid);
+            float goldA  = 1.0f - smoothstep(-aa, aa, dGold);
+            float hotA   = 1.0f - smoothstep(-aa, aa, dHot);
+            float spkA   = 1.0f - smoothstep(-aa, aa, dSparks);
+            float spkInA = 1.0f - smoothstep(-aa, aa, dSparkCore);
+
+            float invO = 1.0f / std::max(outA, 1e-4f);
+            Color3 c = stickerBorder ? lerpColor(COL_STICKER, COL_OUTLINE, inkA * invO) : COL_OUTLINE;
+            c = lerpColor(c, Color3::fromHex(0xE63222), redA * invO);   // cinnabar crimson outer flame
+            c = lerpColor(c, Color3::fromHex(0xF25022), spkA * invO);   // flying embers
+            c = lerpColor(c, Color3::fromHex(0xFF831F), orgA * invO);   // blazing molten orange
+            c = lerpColor(c, Color3::fromHex(0xFFE664), spkInA * invO); // glowing ember center
+            c = lerpColor(c, Color3::fromHex(0xFFE656), goldA * invO);  // bright lemon-gold core
+            c = lerpColor(c, Color3::fromHex(0xFFF9C8), hotA * invO);   // white-hot throat
+            outCol = c;
+            return outA * trailVis_;
+        }
+
+        // Shu Bean: 3D-attached pastel rainbow ribbon streaming cleanly out behind her rump across all 360° turns!
+        if (lx < 0.0f || lx > 0.98f * L || std::fabs(ly) > 0.34f) return 0.0f;
+
+        float wave = 0.055f * std::sin(lx * 7.5f - pose.fxPhase * 14.0f);
+        float ty = ly - wave;
+        float halfBand = 0.23f;
         if (std::fabs(ty) > halfBand) return 0.0f;
 
         float u = (ty + halfBand) / (2.0f * halfBand);
@@ -1836,9 +2200,9 @@ private:
         int band = std::clamp(static_cast<int>(u * 4.0f), 0, 3);
         outCol = PASTEL[band];
 
-        float fadeX = smoothstep(0.0f, 0.15f, tx) * (1.0f - smoothstep(0.55f, 1.22f, tx));
+        float fadeX = smoothstep(0.04f, 0.20f * L, lx) * (1.0f - smoothstep(0.66f * L, 0.96f * L, lx));
         float fadeY = 1.0f - smoothstep(halfBand - 0.04f, halfBand, std::fabs(ty));
-        return fadeX * fadeY * 0.78f;
+        return fadeX * fadeY * 0.85f * trailVis_;
     }
 
     // Center (x, y) and life phase (z) of floating letter i; outS = its half size
@@ -1848,8 +2212,56 @@ private:
         return {-0.34f - ph * 0.30f + 0.05f * std::sin(ph * TAU), 1.12f + ph * 0.46f, ph};
     }
 
+    static float sdTaperedSeg2D(const Vec2& p, const Vec2& a, const Vec2& b, float ra, float rb) {
+        Vec2 pa = p - a, ba = b - a;
+        float h = clampf(dot(pa, ba) / std::max(dot(ba, ba), 1e-6f), 0.0f, 1.0f);
+        return length(pa - ba * h) - lerpf(ra, rb, h);
+    }
+
+    // Plump red chili pepper pillow composited BEHIND Nian's sleeping cheek (Ref 171539)!
+    float evalNianChiliBg(float cx, float cy, float chiliCx, float chiliCy, float chiliDir,
+                          const ShuPose& pose, Color3& outCol) const {
+        float aa = invPxPerUnit_ * 1.4f;
+        Vec2 cp{(cx - chiliCx) * chiliDir, cy - chiliCy};
+        if (std::fabs(cp.x) >= 0.46f || std::fabs(cp.y) >= 0.34f) return 0.0f;
+
+        float dTip  = sdTaperedSeg2D(cp, {-0.25f, -0.05f}, {-0.01f, -0.06f}, 0.054f, 0.138f);
+        float dBody = sdTaperedSeg2D(cp, {-0.01f, -0.06f}, { 0.16f,  0.01f}, 0.138f, 0.148f);
+        float dPod  = smin(dTip, dBody, 0.058f);
+
+        // Crisp 3-prong green leaf calyx + curved stem pointing outward
+        float dC1   = sdTaperedSeg2D(cp, {0.14f,  0.03f}, {0.20f,  0.10f}, 0.044f, 0.015f);
+        float dC2   = sdTaperedSeg2D(cp, {0.16f,  0.00f}, {0.24f,  0.02f}, 0.050f, 0.018f);
+        float dC3   = sdTaperedSeg2D(cp, {0.15f, -0.03f}, {0.21f, -0.08f}, 0.040f, 0.015f);
+        float dStem = sdTaperedSeg2D(cp, {0.21f,  0.03f}, {0.33f,  0.13f}, 0.025f, 0.016f);
+        float dGreen = std::min({dC1, dC2, dC3, dStem});
+        float dAll   = std::min(dPod, dGreen);
+
+        float env    = clampf(pose.fxZzz, 0.0f, 1.0f);
+        float stickA = (1.0f - smoothstep(-aa, aa, dAll - 0.038f)) * env;
+        float inkA   = (1.0f - smoothstep(-aa, aa, dAll - 0.017f)) * env;
+        float podA   = (1.0f - smoothstep(-aa, aa, dPod)) * env;
+        float grnA   = (1.0f - smoothstep(-aa, aa, dGreen)) * env;
+        if (stickA <= 0.01f) return 0.0f;
+
+        float invS = 1.0f / std::max(stickA, 1e-4f);
+        Color3 c = lerpColor(COL_STICKER, COL_OUTLINE, inkA * invS);
+        float hi = 1.0f - smoothstep(0.0f, 0.050f, sdSeg2D(cp, {-0.08f, -0.01f}, {0.08f, 0.05f}));
+        float shade = smoothstep(-0.14f, 0.08f, cp.y);
+        Color3 redBase = lerpColor(Color3::fromHex(0xB81E1A), Color3::fromHex(0xE02F24), shade);
+        Color3 redCol  = lerpColor(redBase, Color3::fromHex(0xFA7E68), hi * 0.55f);
+        c = lerpColor(c, redCol, podA * invS);
+        // Dark crisp inner seam between green calyx and red chili pod
+        float grnInk = (1.0f - smoothstep(-aa, aa, dGreen - 0.014f)) * env;
+        c = lerpColor(c, COL_OUTLINE, grnInk * invS * 0.85f);
+        c = lerpColor(c, Color3::fromHex(0x3B9E47), grnA * invS);
+        outCol = c;
+        return stickA;
+    }
+
     float evalForegroundFx(float cx, float cy, const ShuPose& pose, Color3& outCol) const {
         float aa = invPxPerUnit_ * 1.4f;
+        const bool isNian = (bean_ == BeanId::Nian);
 
         if (pose.fxShock > 0.05f) {
             Vec2 p{cx - 0.04f, cy - (1.16f + pose.bounceY)};
@@ -1863,7 +2275,8 @@ private:
                 float fillA  = (1.0f - smoothstep(-aa, aa, dBurst)) * pose.fxShock;
                 if (outerA > 0.01f) {
                     Color3 c = lerpColor(COL_STICKER, COL_OUTLINE, inkA / std::max(outerA, 1e-4f));
-                    outCol = lerpColor(c, Color3::fromHex(0xF68C2E), fillA / std::max(outerA, 1e-4f));
+                    Color3 fillCol = isNian ? Color3::fromHex(0xE83B28) : Color3::fromHex(0xF68C2E);
+                    outCol = lerpColor(c, fillCol, fillA / std::max(outerA, 1e-4f));
                     return outerA;
                 }
             }
@@ -1874,19 +2287,40 @@ private:
                 float ph = std::fmod(pose.fxPhase * 0.75f + i * 0.5f, 1.0f);
                 float hx = (i == 0 ? 0.62f : -0.58f) + 0.08f * std::sin(ph * TAU);
                 float hy = 1.02f + ph * 0.52f;
-                float hs = lerpf(0.06f, 0.11f, std::sin(ph * PI));
-                Vec2 p{(cx - hx) / std::max(hs, 0.01f), (cy - hy) / std::max(hs, 0.01f)};
-                p.x = std::fabs(p.x);
-                float dHeart = (p.y + p.x > 1.0f)
-                    ? (length(p - Vec2{0.25f, 0.75f}) - 0.353f)
-                    : std::min(length(p - Vec2{0.0f, 1.0f}), length(p - Vec2{0.5f * std::max(p.x + p.y, 0.0f), 0.5f * std::max(p.x + p.y, 0.0f)})) * (p.x - p.y > 0.0f ? 1.0f : -1.0f);
-                dHeart *= hs;
                 float env = std::sin(ph * PI) * pose.fxHearts;
-                float outA = (1.0f - smoothstep(-aa, aa, dHeart - 0.025f)) * env;
-                float inA  = (1.0f - smoothstep(-aa, aa, dHeart)) * env;
-                if (outA > 0.01f) {
-                    outCol = lerpColor(COL_STICKER, Color3::fromHex(0xF07B8C), inA / std::max(outA, 1e-4f));
-                    return outA;
+                if (isNian) {
+                    // Floating inked golden-crimson cute cartoon flame droplets!
+                    float hs = lerpf(0.078f, 0.132f, std::sin(ph * PI));
+                    Vec2 p{(cx - hx) / std::max(hs, 0.01f), (cy - hy) / std::max(hs, 0.01f)};
+                    float dBulb = length(Vec2{p.x, p.y + 0.15f}) - 0.72f;
+                    float dTip  = sdTriangle2D(p, {-0.62f, 0.05f}, {0.62f, 0.05f}, {0.06f, 1.18f});
+                    float dFlame = smin(dBulb, dTip, 0.25f) * hs;
+                    float dCore = (length(Vec2{p.x / 0.42f, (p.y + 0.22f) / 0.55f}) - 1.0f) * hs * 0.45f;
+                    float outA  = (1.0f - smoothstep(-aa, aa, dFlame - 0.028f)) * env;
+                    float inkA  = (1.0f - smoothstep(-aa, aa, dFlame - 0.013f)) * env;
+                    float inA   = (1.0f - smoothstep(-aa, aa, dFlame)) * env;
+                    float coreA = (1.0f - smoothstep(-aa, aa, dCore)) * env;
+                    if (outA > 0.01f) {
+                        float invO = 1.0f / std::max(outA, 1e-4f);
+                        Color3 c = lerpColor(COL_STICKER, COL_OUTLINE, inkA * invO);
+                        c = lerpColor(c, Color3::fromHex(0xE03A26), inA * invO);
+                        outCol = lerpColor(c, Color3::fromHex(0xFDE068), coreA * invO);
+                        return outA;
+                    }
+                } else {
+                    float hs = lerpf(0.06f, 0.11f, std::sin(ph * PI));
+                    Vec2 p{(cx - hx) / std::max(hs, 0.01f), (cy - hy) / std::max(hs, 0.01f)};
+                    p.x = std::fabs(p.x);
+                    float dHeart = (p.y + p.x > 1.0f)
+                        ? (length(p - Vec2{0.25f, 0.75f}) - 0.353f)
+                        : std::min(length(p - Vec2{0.0f, 1.0f}), length(p - Vec2{0.5f * std::max(p.x + p.y, 0.0f), 0.5f * std::max(p.x + p.y, 0.0f)})) * (p.x - p.y > 0.0f ? 1.0f : -1.0f);
+                    dHeart *= hs;
+                    float outA = (1.0f - smoothstep(-aa, aa, dHeart - 0.025f)) * env;
+                    float inA  = (1.0f - smoothstep(-aa, aa, dHeart)) * env;
+                    if (outA > 0.01f) {
+                        outCol = lerpColor(COL_STICKER, Color3::fromHex(0xF07B8C), inA / std::max(outA, 1e-4f));
+                        return outA;
+                    }
                 }
             }
         }
@@ -1905,7 +2339,8 @@ private:
                 float outA = (1.0f - smoothstep(-aa, aa, dz - 0.026f)) * env;
                 float inA  = (1.0f - smoothstep(-aa, aa, dz)) * env;
                 if (outA > 0.01f) {
-                    outCol = lerpColor(COL_STICKER, Color3::fromHex(0x3B53B8), inA / std::max(outA, 1e-4f));
+                    Color3 zCol = isNian ? Color3::fromHex(0xC83A2E) : Color3::fromHex(0x3B53B8);
+                    outCol = lerpColor(COL_STICKER, zCol, inA / std::max(outA, 1e-4f));
                     return outA;
                 }
             }
@@ -1920,7 +2355,14 @@ private:
             float outA = (1.0f - smoothstep(-aa, aa, d - 0.025f)) * pose.fxSpark;
             float inA  = (1.0f - smoothstep(-aa, aa, d)) * pose.fxSpark;
             if (outA > 0.01f) {
-                outCol = lerpColor(COL_STICKER, COL_YEL_LIT, inA / std::max(outA, 1e-4f));
+                if (isNian) {
+                    float inkA = (1.0f - smoothstep(-aa, aa, d - 0.012f)) * pose.fxSpark;
+                    float invO = 1.0f / std::max(outA, 1e-4f);
+                    Color3 c = lerpColor(COL_STICKER, COL_NIAN_RED_BASE, inkA * invO);
+                    outCol = lerpColor(c, Color3::fromHex(0xFDE068), inA * invO);
+                } else {
+                    outCol = lerpColor(COL_STICKER, COL_YEL_LIT, inA / std::max(outA, 1e-4f));
+                }
                 return outA;
             }
         }

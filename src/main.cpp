@@ -63,6 +63,8 @@ enum MenuCmd : UINT {
     CMD_SIZE_S       = 1001,
     CMD_SIZE_M       = 1002,
     CMD_SIZE_L       = 1003,
+    CMD_BEAN_SHU     = 1005,
+    CMD_BEAN_NIAN    = 1006,
     CMD_STICKER      = 1010,
     CMD_GAME_SILENCE = 1011,
     CMD_HIDE_CAPTURE = 1013,
@@ -95,6 +97,7 @@ enum MenuCmd : UINT {
 };
 
 struct AppConfig {
+    int  beanId           = 0;     // 0=Shu (黍泡泡), 1=Nian (年泡泡)
     int  sizePreset       = 1;     // 0=S(156), 1=M(204), 2=L(256)
     int  textOpacityPct   = 40;    // 100(off), 80, 60, 40, 25, 15
     int  fpsCap           = 60;    // 30, 60, 120
@@ -159,6 +162,7 @@ std::wstring getExeConfigPath() {
 }
 
 void loadConfig(AppConfig& cfg, const std::wstring& path) {
+    cfg.beanId         = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"BeanId", 0, path.c_str()), 0, 1);
     cfg.sizePreset     = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"SizePreset", 1, path.c_str()), 0, 2);
     cfg.textOpacityPct = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"TextOpacityPct", 40, path.c_str()), 10, 100);
     int fps = GetPrivateProfileIntW(L"ShuBean", L"FpsCap", 60, path.c_str());
@@ -226,6 +230,7 @@ void saveConfig(const AppConfig& cfg, const std::wstring& path) {
         wb.appendInt(val);
         WritePrivateProfileStringW(L"ShuBean", key, buf, path.c_str());
     };
+    writeInt(L"BeanId", cfg.beanId);
     writeInt(L"SizePreset", cfg.sizePreset);
     writeInt(L"TextOpacityPct", cfg.textOpacityPct);
     writeInt(L"FpsCap", cfg.fpsCap);
@@ -322,7 +327,7 @@ bool ensureSurface(AppState& app, int w, int h, bool forceRecreate = false) {
     return true;
 }
 
-HICON createShuTrayIcon(shu::ShuRenderer& renderer, bool& outOwned) {
+HICON createBeanTrayIcon(shu::ShuRenderer& renderer, shu::BeanId bean, bool& outOwned) {
     outOwned = false;
     constexpr int S = 32;
     // Render directly as premultiplied BGRA so semi-transparent icon edges look crisp on light & dark taskbars!
@@ -330,6 +335,7 @@ HICON createShuTrayIcon(shu::ShuRenderer& renderer, bool& outOwned) {
     shu::ShuPose p = shu::ShuPose::rest();
     p.yaw = -0.35f;
     shu::RenderOpts ro;
+    ro.bean = bean;
     ro.width = S;
     ro.height = S;
     ro.scale = 1.25f;
@@ -399,8 +405,19 @@ void configureOverlayDwm(HWND hwnd) {
     DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &cornerPref, sizeof(cornerPref));
 }
 
+void setDefaultTrayTip(NOTIFYICONDATAW& nid, int beanId) {
+    WBuf tipInit(nid.szTip, std::size(nid.szTip));
+    tipInit.append(beanId == 1
+        ? L"龙泡泡桌面指针 (年泡泡 · 双击暂停 / 右键菜单)"
+        : L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
+}
+
 void showTrayMenu(AppState& app) {
     HMENU hMenu = CreatePopupMenu();
+
+    HMENU hBean = CreatePopupMenu();
+    AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 0 ? MF_CHECKED : 0), CMD_BEAN_SHU,  L"黍泡泡 (Shu Bean)");
+    AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 1 ? MF_CHECKED : 0), CMD_BEAN_NIAN, L"年泡泡 (Nian Bean)");
 
     HMENU hSize = CreatePopupMenu();
     AppendMenuW(hSize, MF_STRING | (app.cfg.sizePreset == 0 ? MF_CHECKED : 0), CMD_SIZE_S, L"小 (Small)");
@@ -429,7 +446,7 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_LONG,  L"经典拉长豆 (Long Bean)");
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_NOD,   L"点头嗯。");
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_SHOCK, L"惊吓炸毛 (O O)");
-    AppendMenuW(hDemo, MF_STRING, CMD_DEMO_ZOOM,  L"彩虹冲刺 (Zoomie)");
+    AppendMenuW(hDemo, MF_STRING, CMD_DEMO_ZOOM,  app.cfg.beanId == 1 ? L"喷火冲刺 (Zoomie)" : L"彩虹冲刺 (Zoomie)");
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_SLEEP, L"慢慢犯困入睡 (过渡演示)");
 
     wchar_t textOpLabel[64];
@@ -442,6 +459,7 @@ void showTrayMenu(AppState& app) {
         opBuf.append(L"%)");
     }
 
+    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hBean),   app.cfg.beanId == 1 ? L"龙泡泡形象 (年泡泡)" : L"龙泡泡形象 (黍泡泡)");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSize),   L"龙泡泡尺寸");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSpeed),  app.cfg.speedMode == 1 ? L"追逐速度 (涡轮加速)" : L"追逐速度 (原速)");
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hFps),    L"刷新率上限");
@@ -515,6 +533,24 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COMMAND: {
             bool changed = false;
             switch (LOWORD(wp)) {
+                case CMD_BEAN_SHU:
+                case CMD_BEAN_NIAN: {
+                    int nextId = (LOWORD(wp) == CMD_BEAN_NIAN) ? 1 : 0;
+                    if (app.cfg.beanId != nextId) {
+                        app.cfg.beanId = nextId;
+                        changed = true;
+                        bool newOwned = false;
+                        HICON newIcon = createBeanTrayIcon(app.renderer, static_cast<shu::BeanId>(nextId), newOwned);
+                        if (app.trayIcon && app.trayIconOwned) DestroyIcon(app.trayIcon);
+                        app.trayIcon = newIcon;
+                        app.trayIconOwned = newOwned;
+                        app.nid.hIcon = app.trayIcon;
+                        setDefaultTrayTip(app.nid, nextId);
+                        if (app.shell) app.shell->updateTrayVisual(app.trayIcon, app.nid.szTip);
+                        app.controller.triggerDemo(shu::ClipId::HappyHop, 1.8f);
+                    }
+                    break;
+                }
                 case CMD_SIZE_S: app.cfg.sizePreset = 0; changed = true; break;
                 case CMD_SIZE_M: app.cfg.sizePreset = 1; changed = true; break;
                 case CMD_SIZE_L: app.cfg.sizePreset = 2; changed = true; break;
@@ -590,7 +626,7 @@ LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 #ifndef SHUBEAN_DESKTOP_ONLY
-int runPreviewSheet(const std::string& outPath) {
+int runPreviewSheet(const std::string& outPath, shu::BeanId bean) {
     constexpr int CELL = 280;
     constexpr int COLS = 4;
     constexpr int ROWS = 3;
@@ -624,10 +660,10 @@ int runPreviewSheet(const std::string& outPath) {
         makeTurn(  0.0f, 76.0f),
         makeTurn( 32.0f, 22.0f),
 
-        {shu::clips::evalHappyHop(0.24f), 16.0f, 1.00f},
-        {shu::clips::evalLongStretch(0.45f, 0.5f), 14.0f, 1.00f},
-        {shu::clips::evalShock(0.25f, 0.2f), 16.0f, 1.00f},
-        {shu::clips::evalSleep(0.6f), 20.0f, 1.00f},
+        {shu::clips::evalHappyHop(0.24f, bean), 16.0f, 1.00f},
+        {shu::clips::evalLongStretch(0.45f, 0.5f, bean), 14.0f, 1.00f},
+        {shu::clips::evalShock(0.25f, 0.2f, bean), 16.0f, 1.00f},
+        {shu::clips::evalSleep(0.6f, bean), 20.0f, 1.00f},
     };
     shots[8].pose.yaw  = -38.0f * shu::DEG2RAD;
     shots[9].pose.yaw  = -28.0f * shu::DEG2RAD;
@@ -637,6 +673,7 @@ int runPreviewSheet(const std::string& outPath) {
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 12; ++i) {
         shu::RenderOpts ro;
+        ro.bean = bean;
         ro.width = CELL;
         ro.height = CELL;
         ro.scale = shots[i].scale;
@@ -669,11 +706,12 @@ int runPreviewSheet(const std::string& outPath) {
     return 0;
 }
 
-int runBenchmark() {
-    auto benchSize = [](int S) {
+int runBenchmark(shu::BeanId bean) {
+    auto benchSize = [bean](int S) {
         std::vector<uint8_t> buf(S * S * 4, 0);
         shu::ShuRenderer renderer;
         shu::RenderOpts ro;
+        ro.bean = bean;
         ro.width = S;
         ro.height = S;
         ro.scale = 1.0f;
@@ -683,7 +721,7 @@ int runBenchmark() {
         ro.enableFx = true;
 
         for (int i = 0; i < 6; ++i) {
-            shu::ShuPose p = shu::clips::evalWalk(i * 0.05f, 0.7f);
+            shu::ShuPose p = shu::clips::evalWalk(i * 0.05f, 0.7f, bean);
             p.yaw = i * 0.4f;
             renderer.render(p, ro, buf.data(), false);
         }
@@ -692,9 +730,9 @@ int runBenchmark() {
         double sumMs = 0.0, worstMs = 0.0;
         for (int i = 0; i < N; ++i) {
             float t = i * (1.0f / 60.0f);
-            shu::ShuPose p = (i < 40) ? shu::clips::evalWalk(t, 0.8f)
-                           : (i < 80) ? shu::clips::evalHappyHop(t)
-                                      : shu::clips::evalLongStretch((i - 80) / 40.0f, t);
+            shu::ShuPose p = (i < 40) ? shu::clips::evalWalk(t, 0.8f, bean)
+                           : (i < 80) ? shu::clips::evalHappyHop(t, bean)
+                                      : shu::clips::evalLongStretch((i - 80) / 40.0f, t, bean);
             p.yaw = (i * 3.0f) * shu::DEG2RAD;
             auto a = std::chrono::steady_clock::now();
             renderer.render(p, ro, buf.data(), false);
@@ -708,8 +746,8 @@ int runBenchmark() {
         if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
             ramMb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
         }
-        std::printf("Benchmark (%dx%d, %d frames): avg=%.2f ms/frame (%.1f FPS max), worst=%.2f ms, WorkingSet=%.2f MB, VRAM=0 MiB\n",
-                    S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs, ramMb);
+        std::printf("Benchmark [%s] (%dx%d, %d frames): avg=%.2f ms/frame (%.1f FPS max), worst=%.2f ms, WorkingSet=%.2f MB, VRAM=0 MiB\n",
+                    bean == shu::BeanId::Nian ? "Nian" : "Shu", S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs, ramMb);
     };
 
     benchSize(204);
@@ -721,6 +759,7 @@ int runBenchmark() {
         std::vector<uint8_t> buf(S * S * 4, 0);
         shu::ShuRenderer renderer;
         shu::RenderOpts ro;
+        ro.bean = bean;
         ro.width = S;
         ro.height = S;
         ro.scale = 1.0f;
@@ -732,7 +771,7 @@ int runBenchmark() {
 
         double sumMs = 0.0, worstMs = 0.0;
         for (int i = 0; i < N; ++i) {
-            shu::ShuPose p = shu::clips::evalSleep(i * (1.0f / 60.0f));
+            shu::ShuPose p = shu::clips::evalSleep(i * (1.0f / 60.0f), bean);
             p.yaw = -0.35f;
             auto a = std::chrono::steady_clock::now();
             renderer.render(p, ro, buf.data(), false);
@@ -741,8 +780,8 @@ int runBenchmark() {
             sumMs += dt;
             if (dt > worstMs) worstMs = dt;
         }
-        std::printf("Benchmark Sleep (%dx%d, %d frames, cache=0.25px): avg=%.2f ms/frame (%.1f FPS max), worst=%.2f ms\n",
-                    S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs);
+        std::printf("Benchmark Sleep [%s] (%dx%d, %d frames, cache=0.25px): avg=%.2f ms/frame (%.1f FPS max), worst=%.2f ms\n",
+                    bean == shu::BeanId::Nian ? "Nian" : "Shu", S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs);
     }
     return 0;
 }
@@ -752,14 +791,20 @@ int runBenchmark() {
 
 int main(int argc, char** argv) {
 #ifndef SHUBEAN_DESKTOP_ONLY
+    shu::BeanId cliBean = shu::BeanId::Shu;
+    std::string previewOut;
+    bool doBench = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--preview-sheet") == 0 && i + 1 < argc) {
-            return runPreviewSheet(argv[i + 1]);
-        }
-        if (std::strcmp(argv[i], "--benchmark") == 0) {
-            return runBenchmark();
+        if (std::strcmp(argv[i], "--nian") == 0) {
+            cliBean = shu::BeanId::Nian;
+        } else if (std::strcmp(argv[i], "--preview-sheet") == 0 && i + 1 < argc) {
+            previewOut = argv[++i];
+        } else if (std::strcmp(argv[i], "--benchmark") == 0) {
+            doBench = true;
         }
     }
+    if (!previewOut.empty()) return runPreviewSheet(previewOut, cliBean);
+    if (doBench) return runBenchmark(cliBean);
 #else
     (void)argc;
     (void)argv;
@@ -829,17 +874,14 @@ int main(int argc, char** argv) {
     configureOverlayDwm(app.overlayHwnd);
     applyCaptureAffinity(app);
 
-    app.trayIcon = createShuTrayIcon(app.renderer, app.trayIconOwned);
+    app.trayIcon = createBeanTrayIcon(app.renderer, static_cast<shu::BeanId>(app.cfg.beanId), app.trayIconOwned);
     app.nid.cbSize = sizeof(app.nid);
     app.nid.hWnd = app.inputHwnd;
     app.nid.uID = TRAY_ID;
     app.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAYICON;
     app.nid.hIcon = app.trayIcon;
-    {
-        WBuf tipInit(app.nid.szTip, std::size(app.nid.szTip));
-        tipInit.append(L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
-    }
+    setDefaultTrayTip(app.nid, app.cfg.beanId);
 
     POINT lastValidCur{400, 400};
     GetCursorPos(&lastValidCur);
@@ -920,7 +962,10 @@ int main(int argc, char** argv) {
         app.mouse.leftClicked = app.mouse.rightClicked = app.mouse.middleClicked = false;
         app.mouse.scrollDelta = 0.0f;
 
-        app.controller.update(dt, in, dpi, app.cfg.speedMode == 1 ? shu::SpeedMode::Turbo : shu::SpeedMode::Normal);
+        const shu::BeanId activeBean = static_cast<shu::BeanId>(app.cfg.beanId);
+        app.controller.update(dt, in, dpi,
+                              app.cfg.speedMode == 1 ? shu::SpeedMode::Turbo : shu::SpeedMode::Normal,
+                              activeBean);
 
         // Fast, non-blocking cursor probe directly on GUI thread (zero Explorer IPC!)
         shu::CursorState curState = app.cursorGuard.probeCursor();
@@ -960,6 +1005,7 @@ int main(int argc, char** argv) {
         int wy = static_cast<int>(std::floor(exactY + 0.5f));
 
         shu::RenderOpts ro;
+        ro.bean = activeBean;
         ro.width = pixSize;
         ro.height = pixSize;
         ro.scale = 1.0f;
@@ -1029,19 +1075,18 @@ int main(int argc, char** argv) {
             lastTopmostCheck = frameStart;
         }
 
-        // Update tray tooltip live FPS every 2.0s via non-blocking ShellWorker queue
+        // Update tray tooltip live FPS every 2.0s via non-blocking ShellWorker queue (also keep app.nid.szTip authoritative!)
         double elapsedFpsMs = std::chrono::duration<double, std::milli>(frameStart - lastFpsReport).count();
         if (elapsedFpsMs >= 2000.0 && fpsFrames > 0) {
             double realFps = fpsFrames * 1000.0 / elapsedFpsMs;
             double avgRender = renderMsSum / fpsFrames;
-            wchar_t tip[128]{};
-            WBuf tb(tip, std::size(tip));
-            tb.append(L"龙泡泡 (黍泡泡) · ");
+            WBuf tb(app.nid.szTip, std::size(app.nid.szTip));
+            tb.append(activeBean == shu::BeanId::Nian ? L"龙泡泡 (年泡泡) · " : L"龙泡泡 (黍泡泡) · ");
             tb.appendInt(static_cast<long long>(std::llround(realFps)));
             tb.append(L" FPS · ");
             tb.appendFixed1(avgRender);
             tb.append(L"ms");
-            if (app.shell) app.shell->updateTrayTip(tip);
+            if (app.shell) app.shell->updateTrayTip(app.nid.szTip);
             fpsFrames = 0;
             renderMsSum = 0.0;
             lastFpsReport = frameStart;

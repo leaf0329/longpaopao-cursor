@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 
 namespace shu {
 
@@ -59,13 +60,18 @@ public:
 
     // Registers (or re-registers after TaskbarCreated) the tray icon exclusively on this worker.
     void registerTray(const NOTIFYICONDATAW& nid) {
-        HICON cloned = nid.hIcon ? CopyIcon(nid.hIcon) : nullptr;
+        SharedIcon cloned = cloneIconShared(nid.hIcon);
         {
             std::lock_guard<std::mutex> lk(state_->mtx);
-            state_->replaceOwnedIconLocked(cloned);
             state_->nid = nid;
-            if (state_->ownedIcon) {
-                state_->nid.hIcon = state_->ownedIcon;
+            if (cloned) {
+                state_->ownedIcon = std::move(cloned);
+                state_->nid.hIcon = state_->ownedIcon.get();
+            } else if (nid.hIcon) {
+                // CopyIcon failed: keep previous worker-owned icon or safe unowned system icon (never borrow GUI handle!)
+                state_->nid.hIcon = state_->ownedIcon
+                    ? state_->ownedIcon.get()
+                    : LoadIconW(nullptr, IDI_APPLICATION);
             }
             ++state_->trayGen;
             state_->trayRegistered = false;
@@ -77,18 +83,32 @@ public:
         state_->cv.notify_all();
     }
 
+    // Atomically updates tray icon and/or tooltip under one lock (keeps in-flight HICON alive via SharedIcon).
+    void updateTrayVisual(HICON icon, const wchar_t* tip) {
+        SharedIcon cloned = cloneIconShared(icon);
+        {
+            std::lock_guard<std::mutex> lk(state_->mtx);
+            if (cloned) {
+                state_->ownedIcon = std::move(cloned);
+                state_->nid.hIcon = state_->ownedIcon.get();
+            }
+            if (tip) {
+                copyTipLocked(state_->nid.szTip, std::size(state_->nid.szTip), tip);
+            }
+            ++state_->tipSeq;
+            if (state_->trayRegistered) {
+                state_->trayModifyPending = true;
+            }
+        }
+        state_->cv.notify_all();
+    }
+
     // Queues a tooltip update; coalesces to the latest text and catches up after in-flight NIM_ADD.
     void updateTrayTip(const wchar_t* tip) {
         if (!tip) return;
         {
             std::lock_guard<std::mutex> lk(state_->mtx);
-            const size_t cap = std::size(state_->nid.szTip);
-            size_t i = 0;
-            while (i + 1 < cap && tip[i] != L'\0') {
-                state_->nid.szTip[i] = tip[i];
-                ++i;
-            }
-            state_->nid.szTip[i] = L'\0';
+            copyTipLocked(state_->nid.szTip, std::size(state_->nid.szTip), tip);
             ++state_->tipSeq;
             if (state_->trayRegistered) {
                 state_->trayModifyPending = true;
@@ -122,6 +142,25 @@ public:
     }
 
 private:
+    using SharedIcon = std::shared_ptr<std::remove_pointer_t<HICON>>;
+
+    static SharedIcon cloneIconShared(HICON src) {
+        if (!src) return {};
+        HICON c = CopyIcon(src);
+        if (!c) return {};
+        return SharedIcon(c, [](HICON h) { if (h) DestroyIcon(h); });
+    }
+
+    static void copyTipLocked(wchar_t* dst, size_t cap, const wchar_t* tip) {
+        if (!dst || cap == 0 || !tip) return;
+        size_t i = 0;
+        while (i + 1 < cap && tip[i] != L'\0') {
+            dst[i] = tip[i];
+            ++i;
+        }
+        dst[i] = L'\0';
+    }
+
     static int64_t steadyNowMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -138,7 +177,7 @@ private:
         std::condition_variable cvDone;
 
         NOTIFYICONDATAW nid{};
-        HICON ownedIcon = nullptr;
+        SharedIcon ownedIcon;
         uint64_t trayGen = 0;
         uint64_t tipSeq = 0;
         uint64_t silenceGen = 0;
@@ -152,18 +191,6 @@ private:
         bool exited = false;
 
         State(HWND hwnd, bool gs) : overlayHwnd(hwnd), gameSilence(gs) {}
-
-        ~State() {
-            if (ownedIcon) {
-                DestroyIcon(ownedIcon);
-                ownedIcon = nullptr;
-            }
-        }
-
-        void replaceOwnedIconLocked(HICON newIcon) {
-            if (ownedIcon) DestroyIcon(ownedIcon);
-            ownedIcon = newIcon;
-        }
     };
 
     std::shared_ptr<State> state_;
@@ -176,6 +203,7 @@ private:
 
         for (;;) {
             NOTIFYICONDATAW nidCopy{};
+            SharedIcon iconKeepAlive;
             uint64_t opGen = 0;
             uint64_t opTipSeq = 0;
             uint64_t opSilenceGen = 0;
@@ -193,6 +221,7 @@ private:
                         doStop = true;
                         needDeleteOnStop = st->trayRegistered;
                         nidCopy = st->nid;
+                        iconKeepAlive = st->ownedIcon;
                         st->trayRegistered = false;
                         break;
                     }
@@ -207,6 +236,7 @@ private:
                         opTipSeq = st->tipSeq;
                         opSilenceGen = st->silenceGen;
                         nidCopy = st->nid;
+                        iconKeepAlive = st->ownedIcon;
                         if (doModify) st->trayModifyPending = false;
                         break;
                     }
@@ -236,18 +266,25 @@ private:
 
             if (doAdd) {
                 BOOL ok = Shell_NotifyIconW(NIM_ADD, &nidCopy);
+                if (!ok) {
+                    // Duplicate uID recovery: if Explorer already holds this icon, sync in place via NIM_MODIFY!
+                    ok = Shell_NotifyIconW(NIM_MODIFY, &nidCopy);
+                }
                 bool deleteNow = false;
                 {
                     std::lock_guard<std::mutex> lk(st->mtx);
                     if (st->stop) {
-                        // Clean up immediately if NIM_ADD succeeded while shutdown was requested (prevents ghost icon!)
+                        // Clean up immediately if registration succeeded while shutdown was requested (prevents ghost icon!)
                         deleteNow = (ok != FALSE);
-                    } else if (st->trayGen == opGen) {
+                    } else if (st->trayGen != opGen) {
+                        // Clean up stale-generation registration before executing the newer TaskbarCreated registerTray!
+                        deleteNow = (ok != FALSE);
+                    } else {
                         if (ok) {
                             st->trayRegistered = true;
                             st->trayAddPending = false;
                             st->trayRetryStep = 0;
-                            // Catch up if tooltip changed while NIM_ADD was in flight
+                            // Catch up if icon/tooltip changed while NIM_ADD was in flight
                             if (st->tipSeq != opTipSeq) {
                                 st->trayModifyPending = true;
                             }
