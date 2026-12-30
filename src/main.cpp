@@ -26,9 +26,10 @@
 #endif
 #include <chrono>
 #include <cmath>
+#ifndef SHUBEAN_DESKTOP_ONLY
 #include <cstdio>
+#endif
 #include <cstring>
-#include <cwchar>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -168,10 +169,61 @@ void loadConfig(AppConfig& cfg, const std::wstring& path) {
     cfg.hideInCapture  = GetPrivateProfileIntW(L"ShuBean", L"HideInCapture", 0, path.c_str()) != 0;
 }
 
+// Lightweight wide-string formatting helpers (avoids pulling ~15 KB of wide-printf CRT tables into the GUI binary!)
+struct WBuf {
+    wchar_t* dst;
+    size_t   cap;
+    size_t   len = 0;
+
+    WBuf(wchar_t* buf, size_t capacity) : dst(buf), cap(capacity) {
+        if (cap > 0) dst[0] = L'\0';
+    }
+    void push(wchar_t ch) {
+        if (len + 1 < cap) {
+            dst[len++] = ch;
+            dst[len] = L'\0';
+        }
+    }
+    void append(const wchar_t* s) {
+        if (!s) return;
+        while (*s && len + 1 < cap) {
+            dst[len++] = *s++;
+        }
+        if (cap > 0) dst[len] = L'\0';
+    }
+    void appendInt(long long v) {
+        if (v < 0) {
+            push(L'-');
+            unsigned long long uv = static_cast<unsigned long long>(-(v + 1)) + 1ULL;
+            appendUInt(uv);
+        } else {
+            appendUInt(static_cast<unsigned long long>(v));
+        }
+    }
+    void appendUInt(unsigned long long v) {
+        wchar_t tmp[24];
+        size_t n = 0;
+        do {
+            tmp[n++] = static_cast<wchar_t>(L'0' + (v % 10ULL));
+            v /= 10ULL;
+        } while (v > 0 && n < std::size(tmp));
+        while (n > 0) push(tmp[--n]);
+    }
+    void appendFixed1(double v) {
+        if (!(v >= 0.0)) v = 0.0;
+        if (v > 9999.9) v = 9999.9;
+        long long tenths = static_cast<long long>(std::llround(v * 10.0));
+        appendInt(tenths / 10);
+        push(L'.');
+        push(static_cast<wchar_t>(L'0' + (tenths % 10)));
+    }
+};
+
 void saveConfig(const AppConfig& cfg, const std::wstring& path) {
     auto writeInt = [&](const wchar_t* key, int val) {
         wchar_t buf[32];
-        std::swprintf(buf, std::size(buf), L"%d", val);
+        WBuf wb(buf, std::size(buf));
+        wb.appendInt(val);
         WritePrivateProfileStringW(L"ShuBean", key, buf, path.c_str());
     };
     writeInt(L"SizePreset", cfg.sizePreset);
@@ -381,10 +433,13 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_SLEEP, L"慢慢犯困入睡 (过渡演示)");
 
     wchar_t textOpLabel[64];
+    WBuf opBuf(textOpLabel, std::size(textOpLabel));
     if (app.cfg.textOpacityPct >= 100) {
-        std::swprintf(textOpLabel, std::size(textOpLabel), L"%ls", L"选字/输入时透明度 (已关闭)");
+        opBuf.append(L"选字/输入时透明度 (已关闭)");
     } else {
-        std::swprintf(textOpLabel, std::size(textOpLabel), L"选字/输入时透明度 (%d%%)", app.cfg.textOpacityPct);
+        opBuf.append(L"选字/输入时透明度 (");
+        opBuf.appendInt(app.cfg.textOpacityPct);
+        opBuf.append(L"%)");
     }
 
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSize),   L"龙泡泡尺寸");
@@ -781,7 +836,10 @@ int main(int argc, char** argv) {
     app.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     app.nid.uCallbackMessage = WM_TRAYICON;
     app.nid.hIcon = app.trayIcon;
-    std::swprintf(app.nid.szTip, std::size(app.nid.szTip), L"%ls", L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
+    {
+        WBuf tipInit(app.nid.szTip, std::size(app.nid.szTip));
+        tipInit.append(L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
+    }
 
     POINT lastValidCur{400, 400};
     GetCursorPos(&lastValidCur);
@@ -977,7 +1035,12 @@ int main(int argc, char** argv) {
             double realFps = fpsFrames * 1000.0 / elapsedFpsMs;
             double avgRender = renderMsSum / fpsFrames;
             wchar_t tip[128]{};
-            std::swprintf(tip, std::size(tip), L"龙泡泡 (黍泡泡) · %.0f FPS · %.1fms", realFps, avgRender);
+            WBuf tb(tip, std::size(tip));
+            tb.append(L"龙泡泡 (黍泡泡) · ");
+            tb.appendInt(static_cast<long long>(std::llround(realFps)));
+            tb.append(L" FPS · ");
+            tb.appendFixed1(avgRender);
+            tb.append(L"ms");
             if (app.shell) app.shell->updateTrayTip(tip);
             fpsFrames = 0;
             renderMsSum = 0.0;

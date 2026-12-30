@@ -35,20 +35,27 @@ function(configure_shu_target target_name is_gui)
     endif()
 
     if(MSVC)
-        # Keep /O2 release flags out of Debug so /RTC1 does not conflict (MSVC D8016)
-        target_compile_options(${target_name} PRIVATE
-            /utf-8
-            /arch:AVX2
-            /W3
-            "$<$<NOT:$<CONFIG:Debug>>:/O2;/Oi;/Ot;/Gy;/Gw;/fp:fast>"
-        )
+        # Keep release flags out of Debug so /RTC1 does not conflict (MSVC D8016)
         if(is_gui)
+            # Desktop binary uses /O1 /GR- on cold UI/Win32 code + hot #pragma optimize("t", on) in shu_renderer.h
+            target_compile_options(${target_name} PRIVATE
+                /utf-8
+                /arch:AVX2
+                /W3
+                "$<$<NOT:$<CONFIG:Debug>>:/O1;/Oi;/Gy;/Gw;/GR-;/fp:fast>"
+            )
             target_link_options(${target_name} PRIVATE
                 /SUBSYSTEM:WINDOWS
                 /ENTRY:mainCRTStartup
                 "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF>"
             )
         else()
+            target_compile_options(${target_name} PRIVATE
+                /utf-8
+                /arch:AVX2
+                /W3
+                "$<$<NOT:$<CONFIG:Debug>>:/O2;/Oi;/Ot;/Gy;/Gw;/fp:fast>"
+            )
             target_link_options(${target_name} PRIVATE /SUBSYSTEM:CONSOLE)
         endif()
     else()

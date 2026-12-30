@@ -1,6 +1,6 @@
 # 龙泡泡桌面指针 · LongPaopao Cursor
 
-一款极低占用的 **Windows 纯原生 C++20 桌面龙泡泡鼠标伴侣**——零 `.NET`、零 `WebView2`、零 GPU 渲染上下文（不创建任何 D3D/Vulkan/OpenGL 上下文），官方预编译单文件仅约 **365 KB**，双击即用。
+一款极低占用的 **Windows 纯原生 C++20 桌面龙泡泡鼠标伴侣**——零 `.NET`、零 `WebView2`、零 GPU 渲染上下文（不创建任何 D3D/Vulkan/OpenGL 上下文），官方预编译单文件仅 **325 KB**，双击即用。
 
 当前首个实装形象为 **黍泡泡（Shu Bean）**，使用纯 CPU AVX2 8 路 SIMD 真 3D 解析 SDF（有向距离场）实时渲染，兼具圆润立体手感、平滑解析抗锯齿与高刷游戏兼容性。
 

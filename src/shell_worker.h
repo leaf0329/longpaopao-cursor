@@ -6,7 +6,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <cwchar>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -83,7 +82,13 @@ public:
         if (!tip) return;
         {
             std::lock_guard<std::mutex> lk(state_->mtx);
-            std::swprintf(state_->nid.szTip, std::size(state_->nid.szTip), L"%ls", tip);
+            const size_t cap = std::size(state_->nid.szTip);
+            size_t i = 0;
+            while (i + 1 < cap && tip[i] != L'\0') {
+                state_->nid.szTip[i] = tip[i];
+                ++i;
+            }
+            state_->nid.szTip[i] = L'\0';
             ++state_->tipSeq;
             if (state_->trayRegistered) {
                 state_->trayModifyPending = true;

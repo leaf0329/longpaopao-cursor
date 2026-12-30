@@ -165,6 +165,10 @@ private:
     }
 };
 
+// Optimize hot 3D-SDF AVX2 renderer for maximum speed even when desktop cold UI code builds with /O1!
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(_DEBUG)
+#pragma optimize("t", on)
+#endif
 class ShuRenderer {
 public:
     static constexpr Color3 COL_BODY_BASE   = Color3::fromHex(0xF5F7F8);
@@ -959,34 +963,7 @@ private:
         charScreenRad_ = allSphereRad_ * pxPerUnit_;
     }
 
-    // ---- Seamless Body SDF (ISSUE #1 FIX: unified cheek widening across whole teardrop, ZERO ridge!) ----
-    float evalBodySDF(const Vec3& q) const {
-        // Apply gentle marshmallow lower-cheek width smoothly across whole body (fading smoothly toward tail!)
-        float frontWeight = smoothstep(-0.35f, 0.35f, q.z) * (1.0f - longAmt_);
-        float cheekWide = 1.0f + 0.070f * smoothstep(0.58f, 0.12f, q.y) * frontWeight;
-        Vec3 qs{q.x / cheekWide, q.y, q.z};
-
-        Vec3 qh = qs - pHead_;
-        float dHead = sdEllipsoid(qh, {0.505f, 0.450f, 0.480f});
-
-        float rMid  = lerpf(0.455f, 0.450f, longAmt_);
-        float rRump = lerpf(0.285f, 0.395f, longAmt_);
-        float dMid  = sdTaperedCapsule(qs, pHead_, pMid_, 0.460f, rMid);
-        float dRump = sdTaperedCapsule(qs, pMid_, pRump_, rMid, rRump);
-        float dTail = sdTaperedCapsule(qs, pRump_, pTailTip_, lerpf(0.285f, 0.300f, longAmt_), 0.110f);
-
-        // Generous C1 smooth union so side profile is one continuous seamless mochi silhouette!
-        float d = smin(dHead, dMid, 0.18f);
-        d = smin(d, dRump, 0.18f);
-        d = smin(d, dTail, 0.15f);
-
-        if (longAmt_ < 0.95f) {
-            float dFlat = smax(d, 0.052f - q.y, 0.13f);
-            d = lerpf(dFlat, d, longAmt_);
-        }
-        return d * 0.94f;
-    }
-
+    // Scalar aux helpers (evaluated once per hit on horn/tail/tag to compute surface color patterns)
     float evalHornsSDF(const Vec3& q, float& outGradT) const {
         float tL1 = 0.0f, tL2 = 0.0f;
         float dLMain1 = sdTaperedCapsule(q, hornBaseL_, hornMidL_, 0.158f, 0.104f, &tL1);
@@ -1015,11 +992,6 @@ private:
             outGradT = (dRFwd < dRMain - 0.015f) ? 0.0f : tRMain;
             return dR;
         }
-    }
-
-    float evalBeadsSDF(const Vec3& q) const {
-        Vec3 pl = rightBeadBasis_.mulT(q - rightBeadCenter_);
-        return sdBeadRing(pl, 0.170f, 0.048f, 13);
     }
 
     // Snug white cord collar + flat vermilion-red rectangular tag with analytic edge border parameter!
@@ -1066,39 +1038,6 @@ private:
         }
     }
 
-    float evalSpikesSDF(const Vec3& q) const {
-        Vec2 t[3][3];
-        spikeTriangles(t);
-        return std::min({sdDorsalTriangle(q, t[0][0], t[0][1], t[0][2], 0.074f, 0.008f, 0.020f),
-                         sdDorsalTriangle(q, t[1][0], t[1][1], t[1][2], 0.078f, 0.008f, 0.020f),
-                         sdDorsalTriangle(q, t[2][0], t[2][1], t[2][2], 0.070f, 0.008f, 0.019f)});
-    }
-
-    float evalFeetSDF(const Vec3& q) const {
-        float d = 1e6f;
-        for (int i = 0; i < 4; ++i) {
-            float df = sdEllipsoid(q - footC_[i], footR_[i]);
-            if (df < d) d = df;
-        }
-        return d;
-    }
-
-    // Fast tail distance ONLY (skips atan2 spiral calculation during raymarching!)
-    float evalTailCloudDistOnly(const Vec3& q) const {
-        Vec3 pt = tailBasis_.mulT(q - tailAnchor_);
-        float dBelly = sdEllipsoid(pt - Vec3{0.0f, 0.03f, -0.13f}, {0.175f, 0.145f, 0.165f});
-        float dSweep1 = sdTaperedCapsule(pt, {0.0f, 0.05f, -0.14f}, {0.0f, 0.16f, -0.32f}, 0.135f, 0.095f);
-        float dSweep2 = sdTaperedCapsule(pt, {0.0f, 0.16f, -0.32f}, {0.0f, 0.30f, -0.39f}, 0.095f, 0.048f);
-        float dSweep3 = sdTaperedCapsule(pt, {0.0f, 0.30f, -0.39f}, {0.0f, 0.34f, -0.29f}, 0.048f, 0.022f);
-        float dSweep  = smin(smin(dSweep1, dSweep2, 0.055f), dSweep3, 0.040f);
-        float dLowCurl = sdEllipsoid(pt - Vec3{0.0f, -0.02f, -0.26f}, {0.135f, 0.095f, 0.110f});
-        Vec3 symPt{std::fabs(pt.x), pt.y, pt.z};
-        float dPetal = sdEllipsoid(symPt - Vec3{0.105f, 0.060f, -0.18f}, {0.095f, 0.105f, 0.125f});
-        float d = smin(dBelly, dSweep, 0.065f);
-        d = smin(d, dLowCurl, 0.055f);
-        return smin(d, dPetal, 0.055f);
-    }
-
     float evalTailCloudSDF(const Vec3& q, float& outSwirl) const {
         Vec3 pt = tailBasis_.mulT(q - tailAnchor_);
 
@@ -1131,29 +1070,21 @@ private:
         return d;
     }
 
-    // Fast single-part scalar distance for ultra-fast 3-tap normals (3x-4x fewer SDF evals!)
-    float evalSinglePartDist(const Vec3& pLocal, uint8_t mat) const {
-        Vec3 q{pLocal.x * invStXZ_, pLocal.y * invSqY_, pLocal.z * invStXZ_};
-        switch (mat) {
-            case MAT_BODY:  return evalBodySDF(q) * scaleComp_;
-            case MAT_HORN:  { float g = 0.0f; return evalHornsSDF(q, g) * scaleComp_; }
-            case MAT_BEAD:  return evalBeadsSDF(q) * scaleComp_;
-            case MAT_SPIKE: return evalSpikesSDF(q) * scaleComp_;
-            case MAT_FOOT:  return evalFeetSDF(q) * scaleComp_;
-            case MAT_TAIL:  return evalTailCloudDistOnly(q) * scaleComp_;
-            case MAT_CORD:
-            case MAT_TAG:   { float d = 1e6f, te = 0.0f; uint8_t m = 0; evalLeftTagSDF(q, d, m, te); return d * scaleComp_; }
-            default:        return evalBodySDF(q) * scaleComp_;
-        }
-    }
-
-    // Fast 3-tap forward-difference normal evaluated ONLY on the hit part (4x faster, mathematically exact!)
+    // 1-call SIMD 3-tap forward-difference normal evaluated ONLY on the requested part
+    // (shares exact geometry single-source-of-truth with the 8-lane raymarcher!)
     Vec3 calcNormalFast(const Vec3& p, uint8_t mat, float d0) const {
         constexpr float e = 0.0035f;
-        float nx = evalSinglePartDist({p.x + e, p.y, p.z}, mat) - d0;
-        float ny = evalSinglePartDist({p.x, p.y + e, p.z}, mat) - d0;
-        float nz = evalSinglePartDist({p.x, p.y, p.z + e}, mat) - d0;
-        return normalize({nx, ny, nz});
+        const float qx = p.x * invStXZ_;
+        const float qy = p.y * invSqY_;
+        const float qz = p.z * invStXZ_;
+        const V8 q{
+            _mm256_setr_ps(qx + e * invStXZ_, qx, qx, qx, qx, qx, qx, qx),
+            _mm256_setr_ps(qy, qy + e * invSqY_, qy, qy, qy, qy, qy, qy),
+            _mm256_setr_ps(qz, qz, qz + e * invStXZ_, qz, qz, qz, qz, qz),
+        };
+        float d[8];
+        evalPart8(partOf(mat), q).store(d);
+        return normalize({d[0] - d0, d[1] - d0, d[2] - d0});
     }
 
     // ---- 8-lane distance evaluation (mirrors the scalar part SDFs above, q = squash-normalized local space) ----
@@ -1997,5 +1928,8 @@ private:
         return 0.0f;
     }
 };
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(_DEBUG)
+#pragma optimize("", on)
+#endif
 
 } // namespace shu
