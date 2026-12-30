@@ -13,8 +13,13 @@ video_out/
 
 # Build outputs & local user preferences
 build/
+CMakeFiles/
+CMakeCache.txt
+cmake-build-*/
 *.exe
 *.obj
+*.o
+*.res
 *.pdb
 *.ilk
 preferences.ini

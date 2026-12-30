@@ -20,6 +20,18 @@ struct InputState {
     float scrollDelta = 0.0f;
 };
 
+// DPI scale of the monitor the pet stands on. Only switches once the pet is comfortably
+// inside the other monitor (16 px hysteresis), preventing size flicker along monitor seams.
+template <class DpiAt>
+float settleDpi(float current, float x, float y, DpiAt dpiAt) {
+    constexpr float MARGIN = 16.0f;
+    float next = dpiAt(x, y);
+    if (next == current) return current;
+    bool inside = dpiAt(x - MARGIN, y) == next && dpiAt(x + MARGIN, y) == next &&
+                  dpiAt(x, y - MARGIN) == next && dpiAt(x, y + MARGIN) == next;
+    return inside ? next : current;
+}
+
 class ShuController {
 public:
     float posX = 400.0f;
@@ -74,7 +86,9 @@ public:
 
     void update(float dt, const InputState& in, float dpiScale, SpeedMode speedMode = SpeedMode::Turbo) {
         dt = clampf(dt, 0.001f, 0.05f);
-        time_ += dt;
+        time_ += static_cast<double>(dt);
+        // Keep cyclic float time bounded in [0, 86400) so multi-week 120 Hz sessions never lose precision
+        const float animT = static_cast<float>(std::fmod(time_, 86400.0));
 
         float cdx = in.cursorX - lastCurX_;
         float cdy = in.cursorY - lastCurY_;
@@ -369,7 +383,7 @@ public:
         blinkCooldown_ -= dt;
         if (blinkCooldown_ <= 0.0f) {
             blinkTimer_ = 0.18f;
-            blinkCooldown_ = 2.8f + std::fmod(time_ * 1.73f, 2.8f);
+            blinkCooldown_ = 2.8f + std::fmod(animT * 1.73f, 2.8f);
         }
         float blinkOpen = 1.0f;
         if (blinkTimer_ > 0.0f) {
@@ -403,70 +417,70 @@ public:
             float u = 1.0f - (demoTimer_ / std::max(demoDuration_, 0.01f));
             blendRate = 10.0f;
             switch (demoClip_) {
-                case ClipId::HappyHop:    target = clips::evalHappyHop(time_); break;
-                case ClipId::LongStretch: target = clips::evalLongStretch(u, time_); blendRate = 8.5f; break;
-                case ClipId::Shock:       target = clips::evalShock(u, time_); blendRate = 18.0f; break;
-                case ClipId::Nod:         target = clips::evalNod(u, time_); break;
-                case ClipId::Run:         target = clips::evalRun(time_); break;
-                default:                  target = clips::evalClickBounce(u, time_); break;
+                case ClipId::HappyHop:    target = clips::evalHappyHop(animT); break;
+                case ClipId::LongStretch: target = clips::evalLongStretch(u, animT); blendRate = 8.5f; break;
+                case ClipId::Shock:       target = clips::evalShock(u, animT); blendRate = 18.0f; break;
+                case ClipId::Nod:         target = clips::evalNod(u, animT); break;
+                case ClipId::Run:         target = clips::evalRun(animT); break;
+                default:                  target = clips::evalClickBounce(u, animT); break;
             }
         } else if (shockTimer_ > 0.0f) {
             activeClip = ClipId::Shock;
             blendRate = 20.0f;
-            target = clips::evalShock(1.0f - shockTimer_ / shockDuration_, time_);
+            target = clips::evalShock(1.0f - shockTimer_ / shockDuration_, animT);
         } else if (clickTimer_ > 0.0f) {
             activeClip = ClipId::ClickBounce;
             blendRate = 18.0f;
-            target = clips::evalClickBounce(1.0f - clickTimer_ / clickDuration_, time_);
+            target = clips::evalClickBounce(1.0f - clickTimer_ / clickDuration_, animT);
         } else if (scrollTimer_ > 0.0f) {
             activeClip = ClipId::ScrollRoll;
             blendRate = 16.0f;
-            target = clips::evalScrollRoll(1.0f - scrollTimer_ / scrollDuration_, scrollDir_, time_);
+            target = clips::evalScrollRoll(1.0f - scrollTimer_ / scrollDuration_, scrollDir_, animT);
         } else if (in.leftDown && dragHoldTimer_ > 0.0f) {
             activeClip = ClipId::DragPush;
             blendRate = 12.0f;
-            target = clips::evalDragPush(time_);
+            target = clips::evalDragPush(animT);
         } else if (happyTimer_ > 0.0f) {
             activeClip = ClipId::HappyHop;
             blendRate = 11.0f;
-            target = clips::evalHappyHop(time_);
+            target = clips::evalHappyHop(animT);
         } else if (wakeTimer_ > 0.0f && !moving) {
             activeClip = ClipId::WakeUp;
             blendRate = 10.0f;
-            target = clips::evalWakeUp(1.0f - wakeTimer_ / wakeDuration_, time_);
+            target = clips::evalWakeUp(1.0f - wakeTimer_ / wakeDuration_, animT);
         } else if (skidding) {
             activeClip = ClipId::SkidBrake;
             blendRate = 16.0f;
-            target = clips::evalSkidBrake(skidIntensity, time_);
+            target = clips::evalSkidBrake(skidIntensity, animT);
         } else if (zooming) {
             activeClip = ClipId::Run;
             blendRate = 12.0f;
-            target = clips::evalRun(time_);
+            target = clips::evalRun(animT);
         } else if (moving) {
             activeClip = ClipId::Walk;
             blendRate = 10.5f;
             float gaitAmp = smoothstep(8.0f, 95.0f, walkSpd);
-            target = clips::evalWalkPhase(walkPhase_, time_, walkSpd01, gaitAmp);
+            target = clips::evalWalkPhase(walkPhase_, animT, walkSpd01, gaitAmp);
         } else if (brakeTimer_ > 0.0f) {
             activeClip = ClipId::BrakeSettle;
             blendRate = 14.0f;
-            target = clips::evalBrakeSettle(1.0f - brakeTimer_ / brakeDuration_, brakeStrength_, time_);
+            target = clips::evalBrakeSettle(1.0f - brakeTimer_ / brakeDuration_, brakeStrength_, animT);
         } else if (sleepStage_ == SleepStage::Drowsy) {
             activeClip = ClipId::Drowsy;
             blendRate = 6.5f;
-            target = clips::evalDrowsy(clampf(stageTimer_ / 2.4f, 0.0f, 1.0f), time_);
+            target = clips::evalDrowsy(clampf(stageTimer_ / 2.4f, 0.0f, 1.0f), animT);
         } else if (sleepStage_ == SleepStage::LyingDown) {
             activeClip = ClipId::LieDown;
             blendRate = 7.0f;
-            target = clips::evalLieDown(clampf(stageTimer_ / 1.15f, 0.0f, 1.0f), time_);
+            target = clips::evalLieDown(clampf(stageTimer_ / 1.15f, 0.0f, 1.0f), animT);
         } else if (sleepStage_ == SleepStage::Sleeping) {
             activeClip = ClipId::Sleep;
             blendRate = 6.0f;
-            target = clips::evalSleep(time_);
+            target = clips::evalSleep(animT);
         } else {
             activeClip = ClipId::Idle;
             blendRate = 7.5f;
-            target = clips::evalIdle(time_, blinkOpen);
+            target = clips::evalIdle(animT, blinkOpen);
         }
 
         target.yaw = facingYaw;
@@ -491,7 +505,7 @@ private:
         stageTimer_ = 0.0f;
     }
 
-    float time_ = 0.0f;
+    double time_ = 0.0;
     float walkPhase_ = 0.0f;
     bool  zoomingLatch_ = false;
     float lastCurX_ = 0.0f, lastCurY_ = 0.0f;

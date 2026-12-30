@@ -30,12 +30,14 @@
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "shu_renderer.h"
 #include "shu_controller.h"
 #include "game_guard.h"
+#include "shell_worker.h"
 #ifndef SHUBEAN_DESKTOP_ONLY
 #include "png_writer.h"
 #endif
@@ -114,12 +116,11 @@ struct AppState {
     HWND overlayHwnd = nullptr;
     HWND inputHwnd   = nullptr;
     HICON trayIcon   = nullptr;
+    bool  trayIconOwned = false;
     NOTIFYICONDATAW nid{};
     UINT wmTaskbarCreated = 0;
-    bool trayRegistered = false;
-    int  trayRetryStep = 0;
-    std::chrono::steady_clock::time_point nextTrayRetry{};
     bool captureAffinityApplied = false;
+    bool dpiDirty = true;
     std::wstring configPath;
 
     HDC     memDC    = nullptr;
@@ -129,11 +130,16 @@ struct AppState {
     int     bufW     = 0;
     int     bufH     = 0;
 
-    AppConfig          cfg;
-    RawMouseAccum      mouse;
-    shu::ShuRenderer   renderer;
-    shu::ShuController controller;
-    shu::GameGuard     guard;
+    int ulwFailStreak = 0;
+    std::chrono::steady_clock::time_point nextUlwRetry{};
+
+    AppConfig                         cfg;
+    RawMouseAccum                     mouse;
+    shu::ShuRenderer                  renderer;
+    shu::ShuController                controller;
+    shu::GameGuard                    cursorGuard; // Non-blocking cursor probe on GUI thread
+    shu::GameGuard::ZOrderTracker     zOrder;
+    std::unique_ptr<shu::ShellWorker> shell;       // Serializes all Explorer RPCs off GUI thread
 
     float curAlpha     = 1.0f;
     bool  overlayShown = false;
@@ -187,8 +193,11 @@ float getDpiForPoint(int x, int y) {
     POINT pt{x, y};
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    static auto fn = reinterpret_cast<GetDpiForMonitorFn>(
-        GetProcAddress(LoadLibraryW(L"shcore.dll"), "GetDpiForMonitor"));
+    static auto fn = []() -> GetDpiForMonitorFn {
+        HMODULE mod = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) mod = GetModuleHandleW(L"shcore.dll");
+        return mod ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(mod, "GetDpiForMonitor")) : nullptr;
+    }();
     if (fn) {
         UINT dx = 96, dy = 96;
         if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx > 0) {
@@ -198,20 +207,35 @@ float getDpiForPoint(int x, int y) {
     return 1.0f;
 }
 
-void ensureSurface(AppState& app, int w, int h) {
-    if (app.bufW == w && app.bufH == h && app.memDC && app.dibBmp) return;
+void destroySurface(AppState& app) {
     if (app.memDC) {
         if (app.oldBmp) SelectObject(app.memDC, app.oldBmp);
         if (app.dibBmp) DeleteObject(app.dibBmp);
         DeleteDC(app.memDC);
-        app.memDC = nullptr;
-        app.dibBmp = nullptr;
-        app.oldBmp = nullptr;
-        app.dibBits = nullptr;
+    } else if (app.dibBmp) {
+        DeleteObject(app.dibBmp);
     }
+    app.memDC = nullptr;
+    app.dibBmp = nullptr;
+    app.oldBmp = nullptr;
+    app.dibBits = nullptr;
+    app.bufW = 0;
+    app.bufH = 0;
+}
+
+// Transactional DIB surface creation: builds and validates new GDI resources before replacing
+// the previous working surface, eliminating null-pointer write crashes on allocation failure!
+bool ensureSurface(AppState& app, int w, int h, bool forceRecreate = false) {
+    if (!forceRecreate && app.bufW == w && app.bufH == h && app.memDC && app.dibBmp && app.dibBits) {
+        return true;
+    }
+    if (w <= 0 || h <= 0) return false;
+
     HDC screenDC = GetDC(nullptr);
-    app.memDC = CreateCompatibleDC(screenDC);
+    if (!screenDC) return false;
+    HDC newDC = CreateCompatibleDC(screenDC);
     ReleaseDC(nullptr, screenDC);
+    if (!newDC) return false;
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -222,16 +246,35 @@ void ensureSurface(AppState& app, int w, int h) {
     bmi.bmiHeader.biCompression = BI_RGB;
 
     void* bits = nullptr;
-    app.dibBmp = CreateDIBSection(app.memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    app.oldBmp = static_cast<HBITMAP>(SelectObject(app.memDC, app.dibBmp));
+    HBITMAP newBmp = CreateDIBSection(newDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!newBmp || !bits) {
+        if (newBmp) DeleteObject(newBmp);
+        DeleteDC(newDC);
+        return false;
+    }
+
+    HGDIOBJ prevObj = SelectObject(newDC, newBmp);
+    if (!prevObj || prevObj == HGDI_ERROR) {
+        DeleteObject(newBmp);
+        DeleteDC(newDC);
+        return false;
+    }
+
+    destroySurface(app);
+    app.memDC = newDC;
+    app.dibBmp = newBmp;
+    app.oldBmp = static_cast<HBITMAP>(prevObj);
     app.dibBits = static_cast<uint8_t*>(bits);
     app.bufW = w;
     app.bufH = h;
+    return true;
 }
 
-HICON createShuTrayIcon(shu::ShuRenderer& renderer) {
+HICON createShuTrayIcon(shu::ShuRenderer& renderer, bool& outOwned) {
+    outOwned = false;
     constexpr int S = 32;
-    std::vector<uint8_t> rgba(S * S * 4, 0);
+    // Render directly as premultiplied BGRA so semi-transparent icon edges look crisp on light & dark taskbars!
+    std::vector<uint8_t> bgra(S * S * 4, 0);
     shu::ShuPose p = shu::ShuPose::rest();
     p.yaw = -0.35f;
     shu::RenderOpts ro;
@@ -242,7 +285,7 @@ HICON createShuTrayIcon(shu::ShuRenderer& renderer) {
     ro.stickerBorder = true;
     ro.groundShadow = false;
     ro.enableFx = false;
-    renderer.render(p, ro, rgba.data(), true);
+    renderer.render(p, ro, bgra.data(), false);
 
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(bi);
@@ -258,17 +301,14 @@ HICON createShuTrayIcon(shu::ShuRenderer& renderer) {
 
     void* bits = nullptr;
     HDC dc = GetDC(nullptr);
-    HBITMAP hColor = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, dc);
-    if (!hColor || !bits) return LoadIconW(nullptr, IDI_APPLICATION);
-
-    auto* dst = static_cast<uint8_t*>(bits);
-    for (int i = 0; i < S * S; ++i) {
-        dst[i * 4 + 0] = rgba[i * 4 + 2];
-        dst[i * 4 + 1] = rgba[i * 4 + 1];
-        dst[i * 4 + 2] = rgba[i * 4 + 0];
-        dst[i * 4 + 3] = rgba[i * 4 + 3];
+    HBITMAP hColor = dc ? CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (dc) ReleaseDC(nullptr, dc);
+    if (!hColor || !bits) {
+        if (hColor) DeleteObject(hColor);
+        return LoadIconW(nullptr, IDI_APPLICATION);
     }
+
+    std::memcpy(bits, bgra.data(), bgra.size());
     // Zero-initialized 1bpp AND mask (passing nullptr leaves uninitialized GDI heap bits that can make the icon invisible!)
     std::vector<uint8_t> maskBits(static_cast<size_t>((S + 7) / 8) * S, 0);
     HBITMAP hMask = CreateBitmap(S, S, 1, 1, maskBits.data());
@@ -279,21 +319,11 @@ HICON createShuTrayIcon(shu::ShuRenderer& renderer) {
     HICON icon = CreateIconIndirect(&ii);
     DeleteObject(hColor);
     if (hMask) DeleteObject(hMask);
-    return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
-}
-
-void ensureTrayIcon(AppState& app, std::chrono::steady_clock::time_point now, bool forceNow) {
-    if (app.trayRegistered || !app.inputHwnd) return;
-    if (!forceNow && now < app.nextTrayRetry) return;
-    if (Shell_NotifyIconW(NIM_ADD, &app.nid)) {
-        app.trayRegistered = true;
-        app.trayRetryStep = 0;
-    } else {
-        static constexpr int kBackoffSec[] = {1, 2, 4, 8, 15};
-        int sec = kBackoffSec[std::min(app.trayRetryStep, 4)];
-        if (app.trayRetryStep < 4) ++app.trayRetryStep;
-        app.nextTrayRetry = now + std::chrono::seconds(sec);
+    if (icon) {
+        outOwned = true;
+        return icon;
     }
+    return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
 void applyCaptureAffinity(AppState& app) {
@@ -301,8 +331,9 @@ void applyCaptureAffinity(AppState& app) {
     // Avoid calling SetWindowDisplayAffinity unnecessarily when hideInCapture is disabled at startup!
     if (!app.cfg.hideInCapture && !app.captureAffinityApplied) return;
     DWORD aff = app.cfg.hideInCapture ? 0x00000011u : 0x00000000u;
-    SetWindowDisplayAffinity(app.overlayHwnd, aff);
-    app.captureAffinityApplied = app.cfg.hideInCapture;
+    if (SetWindowDisplayAffinity(app.overlayHwnd, aff)) {
+        app.captureAffinityApplied = app.cfg.hideInCapture;
+    }
 }
 
 void configureOverlayDwm(HWND hwnd) {
@@ -385,18 +416,19 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     // Recover tray icon immediately if Explorer restarts or finishes shell initialization after launch!
     if (app.wmTaskbarCreated != 0 && msg == app.wmTaskbarCreated) {
-        app.trayRegistered = false;
-        app.trayRetryStep = 0;
-        ensureTrayIcon(app, std::chrono::steady_clock::now(), true);
+        if (app.shell) app.shell->registerTray(app.nid);
         return 0;
     }
 
     switch (msg) {
+        case WM_DISPLAYCHANGE:
+            app.dpiDirty = true;
+            return 0;
         case WM_INPUT: {
             UINT size = 0;
             GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER));
-            if (size > 0 && size <= 256) {
-                uint8_t buf[256];
+            if (size >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) && size <= 256) {
+                alignas(RAWINPUT) uint8_t buf[256];
                 if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
                     const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
                     if (raw->header.dwType == RIM_TYPEMOUSE) {
@@ -411,6 +443,9 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
+            }
+            if (GET_RAWINPUT_CODE_WPARAM(wp) == RIM_INPUT) {
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             return 0;
         }
@@ -444,7 +479,11 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case CMD_SPEED_TURBO:  app.cfg.speedMode = 1; changed = true; break;
 
                 case CMD_STICKER:      app.cfg.stickerBorder = !app.cfg.stickerBorder; changed = true; break;
-                case CMD_GAME_SILENCE: app.cfg.gameSilence   = !app.cfg.gameSilence;   changed = true; break;
+                case CMD_GAME_SILENCE:
+                    app.cfg.gameSilence = !app.cfg.gameSilence;
+                    if (app.shell) app.shell->setGameSilence(app.cfg.gameSilence);
+                    changed = true;
+                    break;
                 case CMD_HIDE_CAPTURE:
                     app.cfg.hideInCapture = !app.cfg.hideInCapture;
                     applyCaptureAffinity(app);
@@ -467,6 +506,9 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app.running = false;
             PostQuitMessage(0);
             return 0;
+        case WM_NCDESTROY:
+            if (app.inputHwnd == hwnd) app.inputHwnd = nullptr;
+            return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -477,6 +519,17 @@ LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PAINT) {
         ValidateRect(hwnd, nullptr);
         return 0;
+    }
+    if (msg == WM_DISPLAYCHANGE) {
+        // Refresh DPI on display topology/scaling change without bypassing monitor-seam hysteresis
+        if (g_app) g_app->dpiDirty = true;
+        return 0;
+    }
+    if (msg == WM_NCDESTROY) {
+        if (g_app && g_app->overlayHwnd == hwnd) {
+            g_app->overlayHwnd = nullptr;
+            g_app->overlayShown = false;
+        }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -606,6 +659,36 @@ int runBenchmark() {
 
     benchSize(204);
     benchSize(306); // 150% DPI real-world test!
+
+    // Sleep mode benchmark at 150% DPI (306x306) with body reuse cache + tight Zzz compositing
+    {
+        constexpr int S = 306, N = 120;
+        std::vector<uint8_t> buf(S * S * 4, 0);
+        shu::ShuRenderer renderer;
+        shu::RenderOpts ro;
+        ro.width = S;
+        ro.height = S;
+        ro.scale = 1.0f;
+        ro.cameraElevDeg = 20.0f;
+        ro.stickerBorder = true;
+        ro.groundShadow = true;
+        ro.enableFx = true;
+        ro.bodyReuseTolPx = 0.25f;
+
+        double sumMs = 0.0, worstMs = 0.0;
+        for (int i = 0; i < N; ++i) {
+            shu::ShuPose p = shu::clips::evalSleep(i * (1.0f / 60.0f));
+            p.yaw = -0.35f;
+            auto a = std::chrono::steady_clock::now();
+            renderer.render(p, ro, buf.data(), false);
+            auto b = std::chrono::steady_clock::now();
+            double dt = std::chrono::duration<double, std::milli>(b - a).count();
+            sumMs += dt;
+            if (dt > worstMs) worstMs = dt;
+        }
+        std::printf("Benchmark Sleep (%dx%d, %d frames, cache=0.25px): avg=%.2f ms/frame (%.1f FPS max), worst=%.2f ms\n",
+                    S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs);
+    }
     return 0;
 }
 #endif
@@ -633,8 +716,12 @@ int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\ShuBeanCursor_SingleInstance");
+    if (!hMutex) {
+        timeEndPeriod(1);
+        return 1;
+    }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (hMutex) CloseHandle(hMutex);
+        CloseHandle(hMutex);
         timeEndPeriod(1);
         return 0;
     }
@@ -658,13 +745,6 @@ int main(int argc, char** argv) {
     app.inputHwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wcIn.lpszClassName, L"ShuBeanInput",
                                     WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
 
-    RAWINPUTDEVICE rid{};
-    rid.usUsagePage = 0x01;
-    rid.usUsage     = 0x02;
-    rid.dwFlags     = RIDEV_INPUTSINK;
-    rid.hwndTarget  = app.inputHwnd;
-    RegisterRawInputDevices(&rid, 1, sizeof(rid));
-
     WNDCLASSEXW wcOv{};
     wcOv.cbSize = sizeof(wcOv);
     wcOv.lpfnWndProc = overlayWndProc;
@@ -675,10 +755,26 @@ int main(int argc, char** argv) {
     DWORD exStyle = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     app.overlayHwnd = CreateWindowExW(exStyle, wcOv.lpszClassName, L"ShuBeanOverlay", WS_POPUP,
                                       0, 0, 204, 204, nullptr, nullptr, hInst, nullptr);
+
+    if (!app.inputHwnd || !app.overlayHwnd) {
+        if (app.overlayHwnd) DestroyWindow(app.overlayHwnd);
+        if (app.inputHwnd) DestroyWindow(app.inputHwnd);
+        CloseHandle(hMutex);
+        timeEndPeriod(1);
+        return 1;
+    }
+
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01;
+    rid.usUsage     = 0x02;
+    rid.dwFlags     = RIDEV_INPUTSINK;
+    rid.hwndTarget  = app.inputHwnd;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+
     configureOverlayDwm(app.overlayHwnd);
     applyCaptureAffinity(app);
 
-    app.trayIcon = createShuTrayIcon(app.renderer);
+    app.trayIcon = createShuTrayIcon(app.renderer, app.trayIconOwned);
     app.nid.cbSize = sizeof(app.nid);
     app.nid.hWnd = app.inputHwnd;
     app.nid.uID = TRAY_ID;
@@ -686,19 +782,27 @@ int main(int argc, char** argv) {
     app.nid.uCallbackMessage = WM_TRAYICON;
     app.nid.hIcon = app.trayIcon;
     std::swprintf(app.nid.szTip, std::size(app.nid.szTip), L"%ls", L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
-    ensureTrayIcon(app, std::chrono::steady_clock::now(), true);
 
-    POINT initPt{};
-    GetCursorPos(&initPt);
-    app.controller.reset(static_cast<float>(initPt.x), static_cast<float>(initPt.y));
+    POINT lastValidCur{400, 400};
+    GetCursorPos(&lastValidCur);
+    app.controller.reset(static_cast<float>(lastValidCur.x), static_cast<float>(lastValidCur.y));
+
+    float dpi = getDpiForPoint(static_cast<int>(std::floor(app.controller.posX)),
+                               static_cast<int>(std::floor(app.controller.posY)));
+    app.dpiDirty = false;
+
+    app.shell = std::make_unique<shu::ShellWorker>(app.overlayHwnd, app.cfg.gameSilence);
+    app.shell->registerTray(app.nid);
+
+    // High-resolution waitable timer (Win10 1803+): replaces the ~2 ms end-of-frame busy-wait spin!
+    HANDLE frameTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/,
+                                               TIMER_ALL_ACCESS);
 
     auto lastTime = std::chrono::steady_clock::now();
-    auto lastGuardCheck = lastTime;
     auto lastTopmostCheck = lastTime;
     auto lastFpsReport = lastTime;
     int  fpsFrames = 0;
     double renderMsSum = 0.0;
-    shu::SceneState scene{};
 
     MSG msg{};
     while (app.running) {
@@ -710,21 +814,13 @@ int main(int argc, char** argv) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (!app.running) break;
+        if (!app.running || !app.overlayHwnd || !IsWindow(app.overlayHwnd)) break;
 
         auto frameStart = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(frameStart - lastTime).count();
         lastTime = frameStart;
 
-        // Retry tray registration even while paused or game-silenced!
-        ensureTrayIcon(app, frameStart, false);
-
-        if (std::chrono::duration<double, std::milli>(frameStart - lastGuardCheck).count() >= 100.0) {
-            scene = app.guard.probe(app.overlayHwnd, app.cfg.gameSilence);
-            lastGuardCheck = frameStart;
-        }
-
-        bool hideNow = app.cfg.paused || scene.shouldSilence;
+        bool hideNow = app.cfg.paused || (app.cfg.gameSilence && app.shell && app.shell->shouldSilence());
         if (hideNow) {
             if (app.overlayShown) {
                 ShowWindow(app.overlayHwnd, SW_HIDE);
@@ -732,13 +828,28 @@ int main(int argc, char** argv) {
             }
             app.mouse.leftClicked = app.mouse.rightClicked = app.mouse.middleClicked = false;
             app.mouse.scrollDelta = 0.0f;
+            fpsFrames = 0;
+            renderMsSum = 0.0;
+            lastFpsReport = frameStart;
             Sleep(50);
             continue;
         }
 
-        POINT cur{};
-        GetCursorPos(&cur);
-        float dpi = getDpiForPoint(cur.x, cur.y);
+        POINT cur = lastValidCur;
+        if (GetCursorPos(&cur)) {
+            lastValidCur = cur;
+        }
+
+        // Scale follows the monitor Shu Bean stands on (16 px hysteresis prevents border flicker!)
+        if (app.dpiDirty) {
+            dpi = getDpiForPoint(static_cast<int>(std::floor(app.controller.posX)),
+                                 static_cast<int>(std::floor(app.controller.posY)));
+            app.dpiDirty = false;
+        } else {
+            dpi = shu::settleDpi(dpi, app.controller.posX, app.controller.posY, [](float x, float y) {
+                return getDpiForPoint(static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)));
+            });
+        }
 
         shu::InputState in;
         in.cursorX = static_cast<float>(cur.x);
@@ -753,17 +864,35 @@ int main(int argc, char** argv) {
 
         app.controller.update(dt, in, dpi, app.cfg.speedMode == 1 ? shu::SpeedMode::Turbo : shu::SpeedMode::Normal);
 
+        // Fast, non-blocking cursor probe directly on GUI thread (zero Explorer IPC!)
+        shu::CursorState curState = app.cursorGuard.probeCursor();
+
         // Adjustable percentage translucency when hovering text input (IDC_IBEAM)
         float targetAlpha = 1.0f;
-        if (app.cfg.textOpacityPct < 100 && scene.isTextCursor) {
+        if (app.cfg.textOpacityPct < 100 && curState.isTextCursor) {
             float pct = static_cast<float>(app.cfg.textOpacityPct) / 100.0f;
             targetAlpha = in.leftDown ? std::max(0.12f, pct * 0.65f) : pct;
         }
         app.curAlpha = shu::lerpf(app.curAlpha, targetAlpha, 1.0f - std::exp(-dt * 12.0f));
 
+        // Back off presentation retries if UpdateLayeredWindow repeatedly failed
+        if (app.ulwFailStreak >= 5 && frameStart < app.nextUlwRetry) {
+            Sleep(50);
+            continue;
+        }
+
         int pixSize = static_cast<int>(std::lround(presetLogicalSize(app.cfg.sizePreset) * dpi));
         pixSize = std::clamp(pixSize, 96, 360);
-        ensureSurface(app, pixSize, pixSize);
+        if (!ensureSurface(app, pixSize, pixSize)) {
+            ++app.ulwFailStreak;
+            if (app.overlayShown) {
+                ShowWindow(app.overlayHwnd, SW_HIDE);
+                app.overlayShown = false;
+            }
+            app.nextUlwRetry = frameStart + std::chrono::milliseconds(std::min(2000, 200 * app.ulwFailStreak));
+            Sleep(50);
+            continue;
+        }
 
         // Subpixel-exact window placement: integer window coords + fractional [-0.5, +0.5] SDF offset
         // completely eliminates 1px integer snapping judder during slow mouse following!
@@ -784,12 +913,14 @@ int main(int argc, char** argv) {
         ro.groundShadow = true;
         ro.enableFx = true;
         ro.bgClearOpaque = false;
+        // During Sleep, breathing moves < 0.25 px/frame: reuse cached body raymarch while
+        // still updating Zzz, text translucency, and window presentation at full FPS!
+        ro.bodyReuseTolPx = (app.controller.activeClip == shu::ClipId::Sleep) ? 0.25f : 0.0f;
 
         auto r0 = std::chrono::steady_clock::now();
         app.renderer.render(app.controller.currentPose, ro, app.dibBits, false);
         auto r1 = std::chrono::steady_clock::now();
-        renderMsSum += std::chrono::duration<double, std::milli>(r1 - r0).count();
-        ++fpsFrames;
+        double frameRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
 
         POINT ptDst{wx, wy};
         POINT ptSrc{0, 0};
@@ -800,53 +931,75 @@ int main(int argc, char** argv) {
         bf.AlphaFormat = AC_SRC_ALPHA;
 
         GdiFlush();
-        if (!UpdateLayeredWindow(app.overlayHwnd, nullptr, &ptDst, &szWnd, app.memDC, &ptSrc, 0, &bf, ULW_ALPHA)) {
-            // Self-heal layered DIB surface if DWM/GDI invalidated it
-            app.bufW = app.bufH = 0;
-            ensureSurface(app, pixSize, pixSize);
-            app.renderer.render(app.controller.currentPose, ro, app.dibBits, false);
-            GdiFlush();
-            UpdateLayeredWindow(app.overlayHwnd, nullptr, &ptDst, &szWnd, app.memDC, &ptSrc, 0, &bf, ULW_ALPHA);
+        bool ulwOk = UpdateLayeredWindow(app.overlayHwnd, nullptr, &ptDst, &szWnd, app.memDC, &ptSrc, 0, &bf, ULW_ALPHA) != FALSE;
+        if (!ulwOk) {
+            // Checked transactional recovery: recreate DIB surface only if allocation succeeds, then retry once
+            if (ensureSurface(app, pixSize, pixSize, true)) {
+                app.renderer.render(app.controller.currentPose, ro, app.dibBits, false);
+                GdiFlush();
+                ulwOk = UpdateLayeredWindow(app.overlayHwnd, nullptr, &ptDst, &szWnd, app.memDC, &ptSrc, 0, &bf, ULW_ALPHA) != FALSE;
+            }
         }
+
+        if (!ulwOk) {
+            ++app.ulwFailStreak;
+            if (app.ulwFailStreak >= 5) {
+                if (app.overlayShown) {
+                    ShowWindow(app.overlayHwnd, SW_HIDE);
+                    app.overlayShown = false;
+                }
+                app.nextUlwRetry = frameStart + std::chrono::milliseconds(std::min(2000, 250 * (app.ulwFailStreak - 4)));
+            }
+            continue;
+        }
+        app.ulwFailStreak = 0;
+        renderMsSum += frameRenderMs;
+        ++fpsFrames;
 
         bool justShown = false;
         if (!app.overlayShown) {
-            // Submit first per-pixel alpha frame BEFORE ShowWindow so DWM never flashes an opaque black surface!
+            // Only show overlay AFTER a confirmed successful UpdateLayeredWindow submission!
             ShowWindow(app.overlayHwnd, SW_SHOWNOACTIVATE);
             app.overlayShown = true;
             justShown = true;
         }
 
-        // Smart Z-order sync (~30 Hz or immediately on show):
-        // yields strictly BELOW tray overflow popups, tooltips, context menus & IME bars!
+        // Bounded, cycle-proof Z-order sync (~30 Hz or immediately on show):
+        // yields strictly BELOW visible tray overflow popups, tooltips, context menus & IME bars!
         if (justShown || std::chrono::duration<double, std::milli>(frameStart - lastTopmostCheck).count() >= 33.0) {
-            shu::GameGuard::syncOverlayZOrder(app.overlayHwnd, justShown);
+            app.zOrder.sync(app.overlayHwnd, justShown);
             lastTopmostCheck = frameStart;
         }
 
-        // Update tray tooltip live FPS every 1.5s
+        // Update tray tooltip live FPS every 2.0s via non-blocking ShellWorker queue
         double elapsedFpsMs = std::chrono::duration<double, std::milli>(frameStart - lastFpsReport).count();
-        if (elapsedFpsMs >= 1500.0 && fpsFrames > 0) {
+        if (elapsedFpsMs >= 2000.0 && fpsFrames > 0) {
             double realFps = fpsFrames * 1000.0 / elapsedFpsMs;
             double avgRender = renderMsSum / fpsFrames;
-            std::swprintf(app.nid.szTip, std::size(app.nid.szTip), L"龙泡泡 (黍泡泡) · %.0f FPS · %.1fms", realFps, avgRender);
-            if (app.trayRegistered && !Shell_NotifyIconW(NIM_MODIFY, &app.nid)) {
-                app.trayRegistered = false;
-                app.trayRetryStep = 0;
-            }
+            wchar_t tip[128]{};
+            std::swprintf(tip, std::size(tip), L"龙泡泡 (黍泡泡) · %.0f FPS · %.1fms", realFps, avgRender);
+            if (app.shell) app.shell->updateTrayTip(tip);
             fpsFrames = 0;
             renderMsSum = 0.0;
             lastFpsReport = frameStart;
         }
 
-        // Precision frame pacing (1ms Sleep for bulk wait + tight yield for final ~1.2ms)
+        // Precision frame pacing using high-resolution waitable timer (falls back cleanly to Sleep)
         int targetFps = app.controller.recommendedFps(app.cfg.fpsCap);
         auto targetEnd = frameStart + std::chrono::microseconds(static_cast<int64_t>(1000000.0 / targetFps));
         for (;;) {
             auto curT = std::chrono::steady_clock::now();
             if (curT >= targetEnd) break;
             auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(targetEnd - curT).count();
-            if (remUs > 2200) {
+            if (frameTimer && remUs > 700) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -static_cast<LONGLONG>(remUs - 400) * 10; // relative, 100 ns units
+                if (!SetWaitableTimer(frameTimer, &due, 0, nullptr, nullptr, FALSE) ||
+                    WaitForSingleObject(frameTimer, 50) == WAIT_FAILED) {
+                    CloseHandle(frameTimer);
+                    frameTimer = nullptr;
+                }
+            } else if (remUs > 2200) {
                 Sleep(static_cast<DWORD>((remUs - 1500) / 1000));
             } else {
                 SwitchToThread();
@@ -854,16 +1007,15 @@ int main(int argc, char** argv) {
         }
     }
 
-    Shell_NotifyIconW(NIM_DELETE, &app.nid);
-    if (app.trayIcon) DestroyIcon(app.trayIcon);
+    // Stop ShellWorker (also removes tray icon cleanly on single serialized owner) before destroying HWNDs/icon
+    app.shell.reset();
+    if (app.trayIcon && app.trayIconOwned) DestroyIcon(app.trayIcon);
     if (app.overlayHwnd) DestroyWindow(app.overlayHwnd);
     if (app.inputHwnd) DestroyWindow(app.inputHwnd);
-    if (app.memDC) {
-        if (app.oldBmp) SelectObject(app.memDC, app.oldBmp);
-        if (app.dibBmp) DeleteObject(app.dibBmp);
-        DeleteDC(app.memDC);
-    }
-    if (hMutex) CloseHandle(hMutex);
+    g_app = nullptr;
+    destroySurface(app);
+    if (frameTimer) CloseHandle(frameTimer);
+    CloseHandle(hMutex);
     timeEndPeriod(1);
     return 0;
 }

@@ -9,14 +9,20 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
 namespace shu {
 
+struct CursorState {
+    bool isTextCursor   = false; // True when hovering text input / I-beam
+    bool isHiddenCursor = false;
+};
+
 struct SceneState {
-    bool shouldSilence  = false;  // True ONLY in fullscreen games or genuine FPS cursor lock
-    bool isTextCursor   = false;  // True when hovering text input / I-beam
+    bool shouldSilence  = false; // True ONLY in fullscreen games or genuine FPS cursor lock
+    bool isTextCursor   = false;
     bool isHiddenCursor = false;
     bool isLockedCursor = false;
     bool isFullscreen   = false;
@@ -28,127 +34,171 @@ public:
         hIBeam_ = LoadCursorW(nullptr, IDC_IBEAM);
     }
 
-    SceneState probe(HWND ownHwnd, bool enableGameSilence) {
-        SceneState st;
-
-        // 1. Inspect cursor visibility & type
+    // Fast, non-blocking cursor inspection (safe on GUI thread; zero Explorer IPC!)
+    CursorState probeCursor() const {
+        CursorState cs;
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         if (GetCursorInfo(&ci)) {
-            if ((ci.flags & CURSOR_SHOWING) == 0) {
-                st.isHiddenCursor = true;
-            }
-            if (ci.hCursor != nullptr && ci.hCursor == hIBeam_) {
-                st.isTextCursor = true;
-            }
+            cs.isHiddenCursor = (ci.flags & CURSOR_SHOWING) == 0;
+            cs.isTextCursor   = (ci.hCursor != nullptr && ci.hCursor == hIBeam_);
+        }
+        return cs;
+    }
+
+    // Fullscreen game / FPS cursor-lock probe (may invoke SHQueryUserNotificationState -> run on ShellWorker!)
+    SceneState probe(HWND ownHwnd, bool enableGameSilence) {
+        SceneState st;
+        CursorState cs = probeCursor();
+        st.isHiddenCursor = cs.isHiddenCursor;
+        st.isTextCursor   = cs.isTextCursor;
+
+        if (!enableGameSilence) {
+            return st;
         }
 
-        // 2. Check genuine FPS mouse-lock via GetClipCursor & foreground-first fullscreen detection:
-        //    - Locked to a tiny center box (<= 32x32), OR
-        //    - Real non-desktop, non-wallpaper foreground application is fullscreen / hidden+clipped!
-        if (enableGameSilence) {
-            HWND fg = GetForegroundWindow();
-            bool eligibleFg = isEligibleGameForeground(fg, ownHwnd);
+        HWND fg = GetForegroundWindow();
+        bool eligibleFg = isEligibleGameForeground(fg, ownHwnd);
 
-            RECT clipRc{};
-            bool clippedTight = false;
-            if (GetClipCursor(&clipRc)) {
-                int cw = clipRc.right - clipRc.left;
-                int ch = clipRc.bottom - clipRc.top;
-                if (cw > 0 && ch > 0 && cw <= 32 && ch <= 32) {
-                    st.isLockedCursor = true;
-                } else if (cw > 0 && ch > 0 && eligibleFg) {
-                    // Compare against the foreground window's monitor (NOT whole virtual desktop!)
-                    // so multi-monitor single-screen clipping never falsely triggers silence.
-                    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-                    MONITORINFO mi{};
-                    mi.cbSize = sizeof(mi);
-                    if (GetMonitorInfoW(mon, &mi)) {
-                        int mw = mi.rcMonitor.right - mi.rcMonitor.left;
-                        int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
-                        if (cw < mw - 8 || ch < mh - 8) {
-                            clippedTight = true;
-                        }
+        RECT clipRc{};
+        bool clippedTight = false;
+        if (GetClipCursor(&clipRc)) {
+            int cw = clipRc.right - clipRc.left;
+            int ch = clipRc.bottom - clipRc.top;
+            if (cw > 0 && ch > 0 && cw <= 32 && ch <= 32) {
+                st.isLockedCursor = true;
+            } else if (cw > 0 && ch > 0 && eligibleFg) {
+                // Compare against foreground window's monitor (NOT whole virtual desktop!)
+                HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoW(mon, &mi)) {
+                    int mw = mi.rcMonitor.right - mi.rcMonitor.left;
+                    int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                    if (cw < mw - 8 || ch < mh - 8) {
+                        clippedTight = true;
                     }
                 }
             }
-
-            // Foreground-first classification: NEVER let global QUNS_BUSY or Wallpaper Engine
-            // bypass desktop/wallpaper exclusions!
-            if (eligibleFg) {
-                st.isFullscreen = detectBorderlessFullscreen(fg);
-                if (!st.isFullscreen) {
-                    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-                    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-                        quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
-                        st.isFullscreen = true;
-                    }
-                }
-            }
-
-            // ONLY silence on actual fullscreen games, tiny FPS cursor lock, or hidden+clipped game cursor!
-            // Normal desktop typing (Backspace, numpad, IME) and wallpaper hosts will NEVER hide Shu Bean!
-            st.shouldSilence = st.isFullscreen || st.isLockedCursor || (eligibleFg && st.isHiddenCursor && clippedTight);
         }
 
+        // Foreground-first classification: NEVER let Wallpaper Engine / desktop hosts trigger silence!
+        if (eligibleFg) {
+            st.isFullscreen = detectBorderlessFullscreen(fg);
+            if (!st.isFullscreen) {
+                QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
+                    quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+                    st.isFullscreen = true;
+                }
+            }
+        }
+
+        st.shouldSilence = st.isFullscreen || st.isLockedCursor || (eligibleFg && st.isHiddenCursor && clippedTight);
         return st;
     }
 
-    // Smart Z-order management: keeps overlay above normal windows & taskbar,
-    // while ALWAYS yielding strictly BELOW visible Windows tray overflow popups,
-    // tooltips, context menus, XAML flyouts, and IME candidate bars!
-    static void syncOverlayZOrder(HWND overlayHwnd, bool forceTopIfClear) {
-        if (!overlayHwnd) return;
+    // Bounded, cycle-proof Z-order management using kernel-snapshot EnumWindows:
+    // keeps overlay above normal windows & taskbar while yielding strictly BELOW visible
+    // system tray overflow popups, tooltips, context menus, XAML flyouts, and IME candidate bars.
+    struct ZOrderTracker {
+        HWND lastRejectedAnchor = nullptr;
+        std::chrono::steady_clock::time_point rejectUntil{};
 
-        HWND lowestPopup = nullptr;
-        bool overlaySeenBeforePopup = false;
-        bool overlaySeen = false;
-        bool taskbarAboveOverlay = false;
+        void reset() {
+            lastRejectedAnchor = nullptr;
+            rejectUntil = {};
+        }
 
-        // Walk ONLY the TOPMOST Z-band from very top downward (typically ~5-15 windows, < 0.02 ms!)
-        for (HWND h = GetTopWindow(nullptr); h != nullptr; h = GetWindow(h, GW_HWNDNEXT)) {
-            LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            if ((ex & WS_EX_TOPMOST) == 0) {
-                break; // Left TOPMOST band
-            }
-            if (h == overlayHwnd) {
-                overlaySeen = true;
-                continue;
-            }
-            if (!IsWindowVisible(h) || isDwmCloaked(h)) continue;
+        void sync(HWND overlayHwnd, bool forceTopIfClear) {
+            if (!overlayHwnd || !IsWindow(overlayHwnd)) return;
 
-            RECT rc{};
-            if (!GetWindowRect(h, &rc) || (rc.right - rc.left) <= 1 || (rc.bottom - rc.top) <= 1) {
-                continue;
-            }
+            struct EnumCtx {
+                HWND overlayHwnd            = nullptr;
+                HWND lowestPopup            = nullptr;
+                bool overlaySeen            = false;
+                bool overlaySeenBeforePopup = false;
+                bool taskbarAboveOverlay    = false;
+                int  visited                = 0;
+            } ctx;
+            ctx.overlayHwnd = overlayHwnd;
 
-            wchar_t cls[128]{};
-            if (GetClassNameW(h, cls, 128) <= 0) continue;
+            EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+                auto& c = *reinterpret_cast<EnumCtx*>(lp);
+                if (++c.visited > 512) return FALSE; // Hard safety cap
 
-            if (isSystemPopupOrMenuClass(cls)) {
-                lowestPopup = h;
-                if (overlaySeen) {
-                    overlaySeenBeforePopup = true;
+                SetLastError(0);
+                LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                if (ex == 0 && GetLastError() != 0) {
+                    return TRUE; // Window disappeared mid-enumeration; keep scanning
                 }
-            } else if (!overlaySeen && (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)) {
-                taskbarAboveOverlay = true;
-            }
-        }
+                if ((ex & WS_EX_TOPMOST) == 0) {
+                    return FALSE; // Left TOPMOST band
+                }
+                if (h == c.overlayHwnd) {
+                    c.overlaySeen = true;
+                    return TRUE;
+                }
+                if (!IsWindowVisible(h)) return TRUE;
 
-        constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        if (lowestPopup != nullptr) {
-            // If overlay is above ANY visible tray overflow / tooltip / menu / IME, drop it strictly behind lowestPopup!
-            if (overlaySeenBeforePopup || !overlaySeen) {
-                SetWindowPos(overlayHwnd, lowestPopup, 0, 0, 0, 0, flags);
+                // Cheap class filter BEFORE invoking GetWindowRect / DwmGetWindowAttribute!
+                wchar_t cls[128]{};
+                if (GetClassNameW(h, cls, 128) <= 0) return TRUE;
+
+                bool isPopup = isSystemPopupOrMenuClass(cls);
+                bool isTaskbar = !isPopup && (wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                                              wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0);
+                if (!isPopup && !isTaskbar) return TRUE;
+
+                RECT rc{};
+                if (!GetWindowRect(h, &rc) || (rc.right - rc.left) <= 1 || (rc.bottom - rc.top) <= 1) {
+                    return TRUE;
+                }
+                if (isDwmCloaked(h)) return TRUE;
+
+                if (isPopup) {
+                    c.lowestPopup = h;
+                    if (c.overlaySeen) {
+                        c.overlaySeenBeforePopup = true;
+                    }
+                } else if (!c.overlaySeen) {
+                    c.taskbarAboveOverlay = true;
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&ctx));
+
+            auto now = std::chrono::steady_clock::now();
+            constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+
+            if (ctx.lowestPopup != nullptr) {
+                if (ctx.overlaySeenBeforePopup || !ctx.overlaySeen) {
+                    // Avoid 30 Hz thrashing if an anchor belongs to a higher Win11 Z-band or vanished
+                    if (ctx.lowestPopup == lastRejectedAnchor && now < rejectUntil) {
+                        return;
+                    }
+                    if (!SetWindowPos(overlayHwnd, ctx.lowestPopup, 0, 0, 0, 0, flags)) {
+                        lastRejectedAnchor = ctx.lowestPopup;
+                        rejectUntil = now + std::chrono::milliseconds(500);
+                    } else {
+                        lastRejectedAnchor = nullptr;
+                    }
+                }
+            } else {
+                lastRejectedAnchor = nullptr;
+                if (forceTopIfClear || !ctx.overlaySeen || ctx.taskbarAboveOverlay) {
+                    SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                }
             }
-        } else if (forceTopIfClear || !overlaySeen || taskbarAboveOverlay) {
-            // No system popup open: keep overlay cleanly above normal apps & taskbar
-            SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
         }
-    }
+    };
 
 private:
     HCURSOR hIBeam_ = nullptr;
+
+    // Foreground process classification cache (avoids OpenProcess + QueryFullProcessImageNameW at 10 Hz)
+    HWND  cachedFgHwnd_        = nullptr;
+    DWORD cachedFgPid_         = 0;
+    bool  cachedFgIsWallpaper_ = false;
 
     static bool isDwmCloaked(HWND h) {
         DWORD cloaked = 0;
@@ -166,11 +216,12 @@ private:
                wcscmp(cls, L"Xaml_WindowedPopupClass") == 0 ||             // Win11 modern XAML menus & popups
                wcscmp(cls, L"PopupHost") == 0 ||                           // Modern flyout popups
                wcscmp(cls, L"ControlCenterWindow") == 0 ||                 // Win11 Quick Settings / Notification flyout
+               wcscmp(cls, L"TaskListThumbnailWnd") == 0 ||                // Taskbar window preview thumbnails
                wcscmp(cls, L"SoPY_Comp") == 0 ||                           // Sogou Pinyin IME candidate popup
+               wcscmp(cls, L"SoPY_Status") == 0 ||                         // Sogou Pinyin IME status bar
                wcscmp(cls, L"MSCTFIME UI") == 0 ||                         // Windows IME candidate UI
                wcscmp(cls, L"Microsoft.IME.UIManager.CandidateWindow.Host") == 0 || // Win10/11 MS Pinyin candidates
-               wcsstr(cls, L"Popup") != nullptr ||
-               wcsstr(cls, L"Tooltip") != nullptr;
+               wcscmp(cls, L"CandidateWindow") == 0;                       // Generic CJK IME candidate popup
     }
 
     static bool isDesktopOrShellClass(const wchar_t* cls) {
@@ -182,7 +233,21 @@ private:
                wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0;
     }
 
-    static bool isWallpaperHost(HWND h) {
+    bool isWallpaperHostCached(HWND h) {
+        if (!h) return false;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (h == cachedFgHwnd_ && pid == cachedFgPid_ && pid != 0) {
+            return cachedFgIsWallpaper_;
+        }
+        bool res = isWallpaperHost(h, pid);
+        cachedFgHwnd_ = h;
+        cachedFgPid_ = pid;
+        cachedFgIsWallpaper_ = res;
+        return res;
+    }
+
+    static bool isWallpaperHost(HWND h, DWORD pid) {
         if (!h) return false;
 
         // 1. Check parent/owner hierarchy for WorkerW / Progman wallpaper hosting
@@ -197,8 +262,6 @@ private:
         }
 
         // 2. Check owning process executable basename (Wallpaper Engine, Lively, Rainmeter, etc.)
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
         if (pid == 0) return false;
 
         HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -237,7 +300,7 @@ private:
         return matched;
     }
 
-    static bool isEligibleGameForeground(HWND fg, HWND ownHwnd) {
+    bool isEligibleGameForeground(HWND fg, HWND ownHwnd) {
         if (!fg || fg == ownHwnd || fg == GetDesktopWindow() || fg == GetShellWindow()) {
             return false;
         }
@@ -248,7 +311,7 @@ private:
         if (GetClassNameW(fg, cls, 128) > 0 && isDesktopOrShellClass(cls)) {
             return false;
         }
-        if (isWallpaperHost(fg)) {
+        if (isWallpaperHostCached(fg)) {
             return false;
         }
         return true;

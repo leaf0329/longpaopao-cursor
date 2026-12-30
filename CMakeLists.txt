@@ -1,12 +1,20 @@
 cmake_minimum_required(VERSION 3.20)
 project(LongPaopaoCursor LANGUAGES CXX)
 
+include(CheckCXXCompilerFlag)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(SHU_SOURCES src/main.cpp)
-set(SHU_LIBS user32 gdi32 shell32 psapi winmm dwmapi)
+set(SHU_BASE_LIBS user32 gdi32 shell32 winmm dwmapi)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC does not keep the Win64 stack 32-byte aligned (GCC bug 54412), so aligned AVX moves can crash.
+    # Feature-test the binutils 2.38+ assembler flag before enabling it.
+    check_cxx_compiler_flag("-Wa,-muse-unaligned-vector-move" HAS_UNALIGNED_VECTOR_MOVE)
+endif()
 
 function(configure_shu_target target_name is_gui)
     target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -18,25 +26,48 @@ function(configure_shu_target target_name is_gui)
         UNICODE
         _UNICODE
     )
-    target_link_libraries(${target_name} PRIVATE ${SHU_LIBS})
+    target_link_libraries(${target_name} PRIVATE ${SHU_BASE_LIBS})
 
     if(is_gui)
         target_compile_definitions(${target_name} PRIVATE SHUBEAN_DESKTOP_ONLY)
+    else()
+        target_link_libraries(${target_name} PRIVATE psapi)
     endif()
 
     if(MSVC)
-        target_compile_options(${target_name} PRIVATE /utf-8 /O2 /Oi /Ot /Gy /Gw /fp:fast /arch:AVX2 /W3)
+        # Keep /O2 release flags out of Debug so /RTC1 does not conflict (MSVC D8016)
+        target_compile_options(${target_name} PRIVATE
+            /utf-8
+            /arch:AVX2
+            /W3
+            "$<$<NOT:$<CONFIG:Debug>>:/O2;/Oi;/Ot;/Gy;/Gw;/fp:fast>"
+        )
         if(is_gui)
-            target_link_options(${target_name} PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /OPT:REF /OPT:ICF)
+            target_link_options(${target_name} PRIVATE
+                /SUBSYSTEM:WINDOWS
+                /ENTRY:mainCRTStartup
+                "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF>"
+            )
         else()
             target_link_options(${target_name} PRIVATE /SUBSYSTEM:CONSOLE)
         endif()
     else()
-        target_compile_options(${target_name} PRIVATE -O3 -ffast-math -mavx2 -Wall -Wextra -Wno-unused-parameter)
+        target_compile_options(${target_name} PRIVATE
+            -mavx2
+            -Wall -Wextra -Wno-unused-parameter
+            "$<$<NOT:$<CONFIG:Debug>>:-O3;-ffast-math;-ffunction-sections;-fdata-sections>"
+        )
         if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
             target_compile_options(${target_name} PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)
+            if(HAS_UNALIGNED_VECTOR_MOVE)
+                target_compile_options(${target_name} PRIVATE -Wa,-muse-unaligned-vector-move)
+            endif()
+            target_link_options(${target_name} PRIVATE -static -static-libgcc -static-libstdc++)
+        elseif(MINGW)
+            # LLVM-MinGW (Clang + libc++/compiler-rt): link statically without forcing libgcc/libstdc++
+            target_link_options(${target_name} PRIVATE -static)
         endif()
-        target_link_options(${target_name} PRIVATE -static -static-libgcc -static-libstdc++)
+        target_link_options(${target_name} PRIVATE $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections>)
         if(is_gui)
             target_link_options(${target_name} PRIVATE -mwindows)
         endif()

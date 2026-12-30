@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -99,7 +100,7 @@ inline bool writePngRGBA(const std::string& path, int w, int h, const uint8_t* r
     if (!fp) return false;
 #endif
     bool ok = (std::fwrite(png.data(), 1, png.size(), fp) == png.size());
-    std::fclose(fp);
+    if (std::fclose(fp) != 0) ok = false;
     return ok;
 }
 

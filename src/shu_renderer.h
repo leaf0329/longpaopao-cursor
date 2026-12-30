@@ -1,12 +1,14 @@
-#pragma once
+﻿#pragma once
 
 #include "math3d.h"
 #include "shu_pose.h"
+#include "simd8.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <immintrin.h>
 #include <mutex>
@@ -23,6 +25,7 @@ struct RenderOpts {
     float masterAlpha    = 1.0f;   // Overall alpha (for adjustable translucent fade)
     float subpixelX      = 0.0f;   // Fractional [-0.5, +0.5] subpixel X offset for silky slow glide
     float subpixelY      = 0.0f;   // Fractional [-0.5, +0.5] subpixel Y offset for silky slow glide
+    float bodyReuseTolPx = 0.0f;   // Reuse the last raymarched body while nothing moved more than this (0 = off)
     bool  stickerBorder  = true;   // Warm off-white Cat-Cursor style sticker halo (#F6F6F3)
     bool  groundShadow   = true;   // Soft contact drop shadow underneath
     bool  enableFx       = true;   // Floating Zzz / hearts / shock burst / zoomie trail
@@ -42,23 +45,35 @@ enum MatId : uint8_t {
     MAT_TAG   = 8,
 };
 
-// Lightweight zero-dependency persistent worker pool (0% CPU when idle/silenced!)
+// Small persistent worker pool. Rows are handed out in small chunks on demand, so fast (P) and
+// slow (E) cores finish together and nobody spins waiting for the thread that got the heavy rows.
 class MiniPool {
 public:
-    explicit MiniPool(int maxWorkers = 8) {
+    explicit MiniPool(int maxWorkers = 4) {
         int hw = static_cast<int>(std::thread::hardware_concurrency());
-        int n = std::clamp(hw > 0 ? hw : 1, 1, maxWorkers);
-        workerCount_ = n;
-        for (int i = 1; i < n; ++i) {
-            workers_.emplace_back([this, i]() { workerLoop(i); });
+        workerCount_ = std::clamp(hw > 0 ? hw : 1, 1, std::max(maxWorkers, 1));
+        workers_.reserve(static_cast<size_t>(workerCount_ - 1));
+        try {
+            for (int i = 1; i < workerCount_; ++i) {
+                workers_.emplace_back([this]() { workerLoop(); });
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                stop_.store(true);
+            }
+            cvStart_.notify_all();
+            for (auto& th : workers_) {
+                if (th.joinable()) th.join();
+            }
+            throw;
         }
     }
 
     ~MiniPool() {
-        stop_.store(true, std::memory_order_release);
-        gen_.fetch_add(1, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lk(mtx_);
+            stop_.store(true);
         }
         cvStart_.notify_all();
         for (auto& th : workers_) {
@@ -69,31 +84,35 @@ public:
     MiniPool(const MiniPool&) = delete;
     MiniPool& operator=(const MiniPool&) = delete;
 
-    void parallelRows(int y0, int y1, const std::function<void(int, int)>& fn) {
+    void parallelRows(int y0, int y1, int chunkRows, const std::function<void(int, int)>& fn) {
         int rows = y1 - y0 + 1;
-        if (rows <= 16 || workerCount_ <= 1) {
+        if (rows <= 0) return;
+        int chunks = (rows + chunkRows - 1) / chunkRows;
+        if (chunks <= 1 || workerCount_ <= 1) {
             fn(y0, y1);
             return;
         }
         jobFn_ = &fn;
         jobY0_ = y0;
         jobY1_ = y1;
-        remaining_.store(workerCount_ - 1, std::memory_order_release);
-        gen_.fetch_add(1, std::memory_order_release);
-        if (sleepingWorkers_.load(std::memory_order_acquire) > 0) {
-            std::lock_guard<std::mutex> lk(mtx_);
+        jobChunk_ = chunkRows;
+        pending_.store(chunks, std::memory_order_release);
+        // High half = generation, low half = chunks left. A successful CAS proves the job is still
+        // live, because parallelRows() can't return before that chunk is reported done.
+        ++gen_;
+        ticket_.store((static_cast<uint64_t>(gen_) << 32) | static_cast<uint32_t>(chunks));
+        if (sleepers_.load() > 0) {
+            { std::lock_guard<std::mutex> lk(mtx_); }
             cvStart_.notify_all();
         }
-
-        int chunk = (rows + workerCount_ - 1) / workerCount_;
-        int my0 = y0;
-        int my1 = std::min(y1, y0 + chunk - 1);
-        if (my0 <= my1) fn(my0, my1);
-
-        // Short spin wait avoids OS wakeup latency (~0.002ms vs ~0.5ms), while workers sleep at 0% CPU when idle!
-        while (remaining_.load(std::memory_order_acquire) > 0) {
+        while (runOne()) {}
+        // Brief spin for immediate worker finish, then real OS sleep if any worker was preempted!
+        for (int spins = 0; spins < 1200; ++spins) {
+            if (pending_.load(std::memory_order_acquire) == 0) return;
             _mm_pause();
         }
+        std::unique_lock<std::mutex> lk(doneMtx_);
+        cvDone_.wait(lk, [&]() { return pending_.load(std::memory_order_acquire) == 0; });
     }
 
 private:
@@ -101,46 +120,47 @@ private:
     std::vector<std::thread> workers_;
     std::mutex mtx_;
     std::condition_variable cvStart_;
-    std::atomic<int> remaining_{0};
-    std::atomic<int> sleepingWorkers_{0};
-    std::atomic<uint64_t> gen_{0};
+    std::mutex doneMtx_;
+    std::condition_variable cvDone_;
+    std::atomic<uint64_t> ticket_{0};
+    std::atomic<int> pending_{0};
+    std::atomic<int> sleepers_{0};
     std::atomic<bool> stop_{false};
+    uint32_t gen_ = 0;
     const std::function<void(int, int)>* jobFn_ = nullptr;
-    int jobY0_ = 0, jobY1_ = 0;
+    int jobY0_ = 0, jobY1_ = 0, jobChunk_ = 1;
 
-    void workerLoop(int id) {
-        uint64_t myGen = 0;
-        for (;;) {
-            // Brief spin (~150us) for consecutive passes within a frame, then OS sleep (0% CPU between frames/when silenced!)
-            int spins = 0;
-            while (gen_.load(std::memory_order_acquire) == myGen) {
-                if (stop_.load(std::memory_order_relaxed)) return;
-                if (++spins < 1200) {
-                    _mm_pause();
-                } else {
-                    sleepingWorkers_.fetch_add(1, std::memory_order_acq_rel);
-                    {
-                        std::unique_lock<std::mutex> lk(mtx_);
-                        cvStart_.wait(lk, [&]() {
-                            return gen_.load(std::memory_order_acquire) != myGen || stop_.load(std::memory_order_relaxed);
-                        });
-                    }
-                    sleepingWorkers_.fetch_sub(1, std::memory_order_acq_rel);
-                    if (stop_.load(std::memory_order_relaxed)) return;
-                    break;
-                }
-            }
-            if (stop_.load(std::memory_order_relaxed)) return;
-            myGen = gen_.load(std::memory_order_acquire);
+    bool hasWork() const { return static_cast<uint32_t>(ticket_.load()) != 0; }
 
-            int rows = jobY1_ - jobY0_ + 1;
-            int chunk = (rows + workerCount_ - 1) / workerCount_;
-            int sy0 = jobY0_ + id * chunk;
-            int sy1 = std::min(jobY1_, sy0 + chunk - 1);
-            if (sy0 <= sy1 && jobFn_) {
-                (*jobFn_)(sy0, sy1);
+    bool runOne() {
+        uint64_t t = ticket_.load();
+        do {
+            if (static_cast<uint32_t>(t) == 0) return false;
+        } while (!ticket_.compare_exchange_weak(t, t - 1));
+        int i = static_cast<int>(static_cast<uint32_t>(t)) - 1;
+        int r0 = jobY0_ + i * jobChunk_;
+        (*jobFn_)(r0, std::min(jobY1_, r0 + jobChunk_ - 1));
+        if (pending_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lk(doneMtx_);
+            cvDone_.notify_one();
+        }
+        return true;
+    }
+
+    void workerLoop() {
+        while (!stop_.load()) {
+            if (runOne()) continue;
+            // Very short spin to bridge consecutive passes of one frame, then a real OS sleep.
+            bool got = false;
+            for (int i = 0; i < 300 && !got; ++i) {
+                _mm_pause();
+                got = hasWork();
             }
-            remaining_.fetch_sub(1, std::memory_order_release);
+            if (got) continue;
+            std::unique_lock<std::mutex> lk(mtx_);
+            sleepers_.fetch_add(1);
+            cvStart_.wait(lk, [&]() { return hasWork() || stop_.load(); });
+            sleepers_.fetch_sub(1);
         }
     }
 };
@@ -193,15 +213,24 @@ public:
     void render(const ShuPose& pose, const RenderOpts& opts, uint8_t* outPixels, bool outRGBA = false) {
         const int W = opts.width;
         const int H = opts.height;
-        if (W <= 0 || H <= 0) return;
+        if (W <= 0 || H <= 0 || !outPixels) return;
 
         ensureBuffers(W, H);
-        prepareFrame(pose, opts);
+        const bool reuseBody = canReuseBody(pose, opts);
+        if (!reuseBody) {
+            prepareFrame(pose, opts);
+            bodyPose_ = pose;
+            bodyOpts_ = opts;
+            bodyValid_ = true;
+        }
 
         const float inkPx = std::max(1.25f, 1.55f * (pxPerUnit_ / 72.0f));
         const float stickerPx = opts.stickerBorder ? std::max(2.0f, 2.75f * (pxPerUnit_ / 72.0f)) : 0.0f;
         const float outlinePadPx = inkPx + stickerPx + 2.0f;
         const float outlinePadWorld = outlinePadPx * invPxPerUnit_;
+
+        // Farthest outline distance that still produces a visible pixel in the compositing pass
+        const float reachWorld = std::max(inkPx + stickerPx + 0.80f, 1.20f) * invPxPerUnit_;
 
         // Update padded bounding spheres for exact continuous minDist outline tracing!
         for (int i = 0; i < NUM_PARTS; ++i) {
@@ -209,7 +238,11 @@ public:
             partPadRad_[i] = pr;
             partPadRadSq_[i] = pr * pr;
         }
-        const float allPadRad = allSphereRad_ + outlinePadWorld;
+        zBackAll_ = 1e6f;
+        for (int i = 0; i < NUM_PARTS; ++i) {
+            zBackAll_ = std::min(zBackAll_, partSphCam_[i].z - partPadRad_[i]);
+        }
+        const float allPadRad = allSphereRad_ + outlinePadWorld + blockRadius();
         const float allPadRadSq = allPadRad * allPadRad;
 
         int x0 = std::max(0, static_cast<int>(std::floor(charScreenCx_ - charScreenRad_ - outlinePadPx - 2.0f)));
@@ -217,76 +250,103 @@ public:
         int y0 = std::max(0, static_cast<int>(std::floor(charScreenCy_ - charScreenRad_ - outlinePadPx - 2.0f)));
         int y1 = std::min(H - 1, static_cast<int>(std::ceil(charScreenCy_ + charScreenRad_ + outlinePadPx + 2.0f)));
 
-        std::fill(hitMask_.begin(), hitMask_.end(), 0);
+        if (!reuseBody) {
+        std::fill(hitMask_.begin(), hitMask_.end(), uint8_t{0});
         std::fill(matBuf_.begin(), matBuf_.end(), static_cast<uint8_t>(MAT_NONE));
         std::fill(alphaBuf_.begin(), alphaBuf_.end(), 0.0f);
         std::fill(depthBuf_.begin(), depthBuf_.end(), -1e6f); // Camera Z (higher = closer!)
         std::fill(minDistPx_.begin(), minDistPx_.end(), 99.0f);
 
-        // 1. Camera-Z invariant 4x4 coarse pre-march (4x fewer coarse probes, ZERO block seams!)
+        // 1. Cone pre-march over 4x4 blocks: how far every ray of a block can skip through empty space
         const int cw = (W + 3) >> 2;
         const int ch = (H + 3) >> 2;
         const int cx0 = x0 >> 2, cx1 = x1 >> 2;
         const int cy0 = y0 >> 2, cy1 = y1 >> 2;
-        const float coarseKeepDist = outlinePadWorld + invPxPerUnit_ * 4.5f;
+        std::fill(blocks_.begin(), blocks_.end(), Block{});
 
-        pool_.parallelRows(cy0, cy1, [&](int r0, int r1) {
+        // Collects block indices of a row range and hands them over 8 at a time
+        auto forBlocks8 = [&](int r0, int r1, auto&& wanted, auto&& run) {
+            float qx[8], qy[8];
+            Block* qb[8];
+            int n = 0;
             for (int by = r0; by <= r1; ++by) {
-                float cy = (centerY_ - (by * 4 + 2.0f)) * invPxPerUnit_;
                 for (int bx = cx0; bx <= cx1; ++bx) {
                     float cx = ((bx * 4 + 2.0f) - centerX_) * invPxPerUnit_;
-                    float dx = cx - allSphereCam_.x;
-                    float dy = cy - allSphereCam_.y;
-                    int cIdx = by * cw + bx;
-                    if (dx * dx + dy * dy > allPadRadSq) {
-                        coarseState_[cIdx] = 0;
-                        continue;
-                    }
-                    float hitZCam = -1e6f, minD = 1e6f;
-                    bool hit = traceCoarse(cx, cy, hitZCam, minD);
-                    if (hit) {
-                        coarseState_[cIdx] = 2;
-                        coarseHitZ_[cIdx] = hitZCam;
-                    } else if (minD < coarseKeepDist) {
-                        coarseState_[cIdx] = 1;
-                        coarseHitZ_[cIdx] = 1e6f;
-                    } else {
-                        coarseState_[cIdx] = 0;
-                    }
+                    float cy = (centerY_ - (by * 4 + 2.0f)) * invPxPerUnit_;
+                    if (!wanted(bx, by, cx, cy)) continue;
+                    qx[n] = cx; qy[n] = cy; qb[n] = &blocks_[by * cw + bx];
+                    if (++n == 8) { run(n, qx, qy, qb); n = 0; }
                 }
             }
+            if (n) run(n, qx, qy, qb);
+        };
+
+        pool_.parallelRows(cy0, cy1, 4, [&](int r0, int r1) {
+            forBlocks8(r0, r1,
+                [&](int, int, float cx, float cy) {
+                    float dx = cx - allSphereCam_.x, dy = cy - allSphereCam_.y;
+                    return dx * dx + dy * dy <= allPadRadSq;
+                },
+                [&](int n, const float* qx, const float* qy, Block* const* qb) { coneMarch8(n, qx, qy, reachWorld, qb); });
         });
 
-        // 2. Full-resolution primary raymarch pass (interior tiles skip outline padding & converge in 2-4 steps!)
-        pool_.parallelRows(y0, y1, [&](int r0, int r1) {
-            for (int py = r0; py <= r1; ++py) {
-                float cy = (centerY_ - (py + 0.5f)) * invPxPerUnit_;
-                int by = py >> 2;
-                for (int px = x0; px <= x1; ++px) {
-                    int bx = px >> 2;
-                    int cIdx = by * cw + bx;
-                    uint8_t cs = coarseState_[cIdx];
-                    if (cs == 0) continue;
+        // Interior blocks (all 4 neighbors hit at nearly the SAME depth) never need the outline distance
+        for (int by = std::max(1, cy0); by <= std::min(ch - 2, cy1); ++by) {
+            for (int bx = std::max(1, cx0); bx <= std::min(cw - 2, cx1); ++bx) {
+                Block* b = &blocks_[by * cw + bx];
+                auto sameDepth = [&](const Block& o) { return o.hit && std::fabs(o.hitZ - b->hitZ) < 0.12f; };
+                b->interior = b->hit && sameDepth(b[-1]) && sameDepth(b[1]) && sameDepth(b[-cw]) && sameDepth(b[cw]);
+            }
+        }
 
-                    float cx = ((px + 0.5f) - centerX_) * invPxPerUnit_;
-                    int idx = py * W + px;
+        pool_.parallelRows(cy0, cy1, 4, [&](int r0, int r1) {
+            forBlocks8(r0, r1,
+                [&](int bx, int by, float, float) { return blocks_[by * cw + bx].active; },
+                [&](int n, const float* qx, const float* qy, Block* const* qb) { boundBlocks8(n, qx, qy, reachWorld, qb); });
+        });
 
-                    bool safeInt = (cs == 2) && bxSafeSmooth(bx, by, cw, ch);
-                    float seedZ = safeInt ? (coarseHitZ_[cIdx] + 0.14f) : 1e6f;
-                    float padW  = safeInt ? 0.0f : outlinePadWorld;
-
-                    RayHit h = traceRay(cx, cy, seedZ, padW, !safeInt);
-                    if (h.hit) {
-                        hitMask_[idx] = 1;
-                        matBuf_[idx] = h.mat;
-                        depthBuf_[idx] = h.zCam;
-                        posBuf_[idx] = h.posLocal;
-                        normBuf_[idx] = h.normalLoc;
-                        alphaBuf_[idx] = 1.0f;
-                        minDistPx_[idx] = 0.0f;
-                        colBuf_[idx] = shadeHit(h, invPxPerUnit_, true);
-                    } else if (h.minDist < outlinePadWorld) {
-                        minDistPx_[idx] = h.minDist * pxPerUnit_;
+        // 2. Full-resolution primary raymarch pass: two coherent 4x2 packets per block
+        pool_.parallelRows(cy0, cy1, 2, [&](int r0, int r1) {
+            for (int by = r0; by <= r1; ++by) {
+                for (int bx = cx0; bx <= cx1; ++bx) {
+                    const Block& b = blocks_[by * cw + bx];
+                    if (!b.active) continue;
+                    for (int half = 0; half < 2; ++half) {
+                        float qx[8], qy[8];
+                        for (int k = 0; k < 8; ++k) {
+                            qx[k] = ((bx * 4 + (k & 3) + 0.5f) - centerX_) * invPxPerUnit_;
+                            qy[k] = (centerY_ - (by * 4 + half * 2 + (k >> 2) + 0.5f)) * invPxPerUnit_;
+                        }
+                        RayHit hs[8];
+                        F8 X = F8::load(qx), Y = F8::load(qy);
+                        const float pad = b.interior ? 0.0f : reachWorld;
+                        int hits = traceRays8(0xFF, X, Y, F8(b.zStart), F8(b.zEnd), b.parts, pad, true, hs);
+                        if (b.interior && hits != 0xFF) {
+                            // Rare: a ray slipped past the expected surface, so trace those rays through the whole scene
+                            traceRays8(0xFF & ~hits, X, Y, F8(b.zStart), F8(zBackAll_), ALL_PARTS, pad, true, hs);
+                        }
+                        for (int k = 0; k < 8; ++k) {
+                            int px = bx * 4 + (k & 3), py = by * 4 + half * 2 + (k >> 2);
+                            if (px >= W || py >= H) continue;
+                            const RayHit& h = hs[k];
+                            int idx = py * W + px;
+                            if (h.hit) {
+                                hitMask_[idx] = 1;
+                                matBuf_[idx] = h.mat;
+                                depthBuf_[idx] = h.zCam;
+                                aaNear_[idx] = h.zNear;
+                                aaFar_[idx] = zBackAll_;
+                                posBuf_[idx] = h.posLocal;
+                                normBuf_[idx] = h.normalLoc;
+                                alphaBuf_[idx] = 1.0f;
+                                minDistPx_[idx] = 0.0f;
+                                colBuf_[idx] = shadeHit(h, invPxPerUnit_, true);
+                            } else if (h.minDist < reachWorld) {
+                                minDistPx_[idx] = h.minDist * pxPerUnit_;
+                                aaNear_[idx] = h.zNear;
+                                aaFar_[idx] = h.zFar;
+                            }
+                        }
                     }
                 }
             }
@@ -307,7 +367,35 @@ public:
             std::memcpy(colSnap_.data() + copyStart, colBuf_.data() + copyStart, copyCount * sizeof(Color3));
         }
 
-        pool_.parallelRows(sy0, sy1, [&](int r0, int r1) {
+        pool_.parallelRows(sy0, sy1, 8, [&](int r0, int r1) {
+            // Perimeter pixels are traced two at a time (2 x 4 subsamples = one 8-ray packet)
+            float qx[8] = {}, qy[8] = {}, qz0[8] = {}, qz1[8] = {};
+            uint32_t qParts = 0;
+            int   qi[2], qn = 0;
+            auto flushAA = [&]() {
+                if (qn == 0) return;
+                RayHit hs[8];
+                traceRays8((1 << (qn * 4)) - 1, F8::load(qx), F8::load(qy), F8::load(qz0), F8::load(qz1), qParts, 0.0f, false, hs);
+                qParts = 0;
+                for (int j = 0; j < qn; ++j) {
+                    Color3 acc{0, 0, 0};
+                    float aAcc = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        const RayHit& sh = hs[j * 4 + k];
+                        if (sh.hit) {
+                            acc = acc + shadeHit(sh, invPxPerUnit_ * 0.55f, false);
+                            aAcc += 1.0f;
+                        }
+                    }
+                    if (aAcc > 0.0f) {
+                        colBuf_[qi[j]] = acc * (1.0f / aAcc);
+                        alphaBuf_[qi[j]] = aAcc * 0.25f;
+                    } else {
+                        alphaBuf_[qi[j]] = 0.0f;
+                    }
+                }
+                qn = 0;
+            };
             for (int py = r0; py <= r1; ++py) {
                 for (int px = sx0; px <= sx1; ++px) {
                     int idx = py * W + px;
@@ -328,23 +416,16 @@ public:
                     }
 
                     if (onOuterPerim) {
-                        Color3 acc{0, 0, 0};
-                        float aAcc = 0.0f;
-                        for (int s = 0; s < 4; ++s) {
-                            float cx = ((px + 0.5f + OFF[s][0]) - centerX_) * invPxPerUnit_;
-                            float cy = (centerY_ - (py + 0.5f + OFF[s][1])) * invPxPerUnit_;
-                            RayHit sh = traceRay(cx, cy, 1e6f, 0.0f, false);
-                            if (sh.hit) {
-                                acc = acc + shadeHit(sh, invPxPerUnit_ * 0.55f, false);
-                                aAcc += 1.0f;
-                            }
+                        const Block& b = blocks_[(py >> 2) * cw + (px >> 2)];
+                        qParts |= b.interior ? ALL_PARTS : b.parts;
+                        for (int k = 0; k < 4; ++k) {
+                            qz0[qn * 4 + k] = aaNear_[idx];
+                            qz1[qn * 4 + k] = b.interior ? aaFar_[idx] : std::max(aaFar_[idx], b.zEnd);
+                            qx[qn * 4 + k] = ((px + 0.5f + OFF[k][0]) - centerX_) * invPxPerUnit_;
+                            qy[qn * 4 + k] = (centerY_ - (py + 0.5f + OFF[k][1])) * invPxPerUnit_;
                         }
-                        if (aAcc > 0.0f) {
-                            colBuf_[idx] = acc * (1.0f / aAcc);
-                            alphaBuf_[idx] = aAcc * 0.25f;
-                        } else {
-                            alphaBuf_[idx] = 0.0f;
-                        }
+                        qi[qn] = idx;
+                        if (++qn == 2) flushAA();
                         continue;
                     }
 
@@ -405,13 +486,31 @@ public:
                     }
                 }
             }
+            flushAA();
         });
+
+        } // !reuseBody
 
         // 4. Final Compositing (ONLY inside active character + shadow + FX dirty bbox!)
         const float masterA = clampf(opts.masterAlpha, 0.0f, 1.0f);
         const bool hasFgFx = opts.enableFx && (pose.fxZzz > 0.02f || pose.fxHearts > 0.02f || pose.fxShock > 0.02f || pose.fxSpark > 0.02f);
         const bool hasRainbow = opts.enableFx && (pose.fxRainbow > 0.02f);
         const float aaPx = 0.72f;
+        // Zzz only covers two small letters beside the head, so the rest of the frame can still be skipped
+        const bool zzzOnly = hasFgFx && pose.fxHearts <= 0.02f && pose.fxShock <= 0.02f && pose.fxSpark <= 0.02f;
+        Vec3 zzz[2]; // x, y = letter center, z = half extent including its outline
+        for (int i = 0; i < 2; ++i) {
+            float s;
+            zzz[i] = zzzLetter(pose.fxPhase, i, s);
+            zzz[i].z = s * 1.24f + 0.026f + invPxPerUnit_ * 1.5f;
+        }
+        auto fxMayCover = [&](float cx, float cy) {
+            if (!zzzOnly) return hasFgFx;
+            for (const Vec3& z : zzz) {
+                if (std::fabs(cx - z.x) < z.z && std::fabs(cy - z.y) < z.z) return true;
+            }
+            return false;
+        };
 
         if (!opts.bgClearOpaque) {
             std::memset(outPixels, 0, static_cast<size_t>(W) * H * 4);
@@ -429,7 +528,7 @@ public:
         int cyMin = hasFgFx ? 0 : std::max(0, y0);
         int cyMax = std::min(H - 1, std::max(y1, static_cast<int>(std::ceil(centerY_ + 0.42f * pxPerUnit_))));
 
-        pool_.parallelRows(cyMin, cyMax, [&](int r0, int r1) {
+        pool_.parallelRows(cyMin, cyMax, 16, [&](int r0, int r1) {
             for (int py = r0; py <= r1; ++py) {
                 float cy = (centerY_ - (py + 0.5f)) * invPxPerUnit_;
                 for (int px = cxMin; px <= cxMax; ++px) {
@@ -437,59 +536,70 @@ public:
                     float dOut = minDistPx_[idx];
                     float bodyA = alphaBuf_[idx];
                     // Ultra-fast skip when strictly outside outline, shadow band, and active FX!
-                    if (bodyA <= 0.002f && dOut >= inkPx + stickerPx + aaPx && !hasFgFx && !hasRainbow && cy > 0.25f) {
+                    float cx = ((px + 0.5f) - centerX_) * invPxPerUnit_;
+                    const bool fxHere = hasFgFx && fxMayCover(cx, cy);
+                    if (bodyA <= 0.002f && dOut >= inkPx + stickerPx + aaPx && !hasRainbow && cy > 0.25f && !fxHere) {
                         continue;
                     }
-                    float cx = ((px + 0.5f) - centerX_) * invPxPerUnit_;
 
-                    Color3 dstCol = opts.bgClearOpaque ? opts.bgColor : Color3{0, 0, 0};
-                    float  dstA   = opts.bgClearOpaque ? 1.0f : 0.0f;
+                    // Composite all internal character layers at intrinsic opacity FIRST, then apply
+                    // masterAlpha ONCE so translucent text-hover fade is exact (e.g. 40% stays 40%,
+                    // never stacked to 78% with sticker/ink bleed-through!).
+                    Color3 fgCol{0, 0, 0};
+                    float  fgA = 0.0f;
 
                     auto blendOver = [&](const Color3& srcC, float srcA) {
                         srcA = clampf(srcA, 0.0f, 1.0f);
                         if (srcA <= 1e-4f) return;
-                        float outA = srcA + dstA * (1.0f - srcA);
+                        float outA = srcA + fgA * (1.0f - srcA);
                         if (outA > 1e-5f) {
                             float invOut = 1.0f / outA;
-                            float dstW = dstA * (1.0f - srcA);
-                            dstCol.r = (srcC.r * srcA + dstCol.r * dstW) * invOut;
-                            dstCol.g = (srcC.g * srcA + dstCol.g * dstW) * invOut;
-                            dstCol.b = (srcC.b * srcA + dstCol.b * dstW) * invOut;
+                            float dstW = fgA * (1.0f - srcA);
+                            fgCol.r = (srcC.r * srcA + fgCol.r * dstW) * invOut;
+                            fgCol.g = (srcC.g * srcA + fgCol.g * dstW) * invOut;
+                            fgCol.b = (srcC.b * srcA + fgCol.b * dstW) * invOut;
                         }
-                        dstA = outA;
+                        fgA = outA;
                     };
 
                     if (opts.groundShadow && cy < 0.28f && cy > -0.40f) {
-                        float shA = evalGroundShadow(cx, cy, pose);
-                        if (shA > 0.002f) blendOver(Color3{0.10f, 0.13f, 0.18f}, shA * masterA);
+                        float shA = evalGroundShadow(cx, cy, bodyPose_);
+                        if (shA > 0.002f) blendOver(Color3{0.10f, 0.13f, 0.18f}, shA);
                     }
 
                     if (hasRainbow) {
                         Color3 rbCol;
                         float rbA = evalRainbowTrail(cx, cy, pose, rbCol);
-                        if (rbA > 0.005f) blendOver(rbCol, rbA * pose.fxRainbow * masterA);
+                        if (rbA > 0.005f) blendOver(rbCol, rbA * pose.fxRainbow);
                     }
 
                     if (opts.stickerBorder && dOut < inkPx + stickerPx + aaPx) {
                         float stickA = 1.0f - smoothstep(inkPx + stickerPx - aaPx, inkPx + stickerPx + aaPx, dOut);
-                        if (stickA > 0.002f) blendOver(COL_STICKER, stickA * masterA);
+                        if (stickA > 0.002f) blendOver(COL_STICKER, stickA);
                     }
                     if (dOut < inkPx + aaPx) {
                         float outInkA = 1.0f - smoothstep(inkPx - aaPx, inkPx + aaPx, dOut);
-                        if (outInkA > 0.002f) blendOver(COL_OUTLINE, outInkA * masterA);
+                        if (outInkA > 0.002f) blendOver(COL_OUTLINE, outInkA);
                     }
 
                     if (bodyA > 0.002f) {
-                        blendOver(colBuf_[idx], bodyA * masterA);
+                        blendOver(colBuf_[idx], bodyA);
                     }
 
-                    if (hasFgFx) {
+                    if (fxHere) {
                         Color3 fxC;
                         float fxA = evalForegroundFx(cx, cy, pose, fxC);
-                        if (fxA > 0.002f) blendOver(fxC, fxA * masterA);
+                        if (fxA > 0.002f) blendOver(fxC, fxA);
                     }
 
-                    if (!opts.bgClearOpaque && dstA <= 1e-4f) continue;
+                    float dstA = fgA * masterA;
+                    Color3 dstCol = fgCol;
+                    if (opts.bgClearOpaque) {
+                        dstCol = lerpColor(opts.bgColor, fgCol, dstA);
+                        dstA = 1.0f;
+                    } else if (dstA <= 1e-4f) {
+                        continue;
+                    }
 
                     uint8_t* p = outPixels + idx * 4;
                     if (outRGBA) {
@@ -510,16 +620,33 @@ public:
 
 private:
     static constexpr int NUM_PARTS = 7;
+    static constexpr uint32_t ALL_PARTS = (1u << NUM_PARTS) - 1u;
+
+    // Conservative bounds shared by the 16 rays of a 4x4 pixel block (camera Z, higher = closer)
+    struct Block {
+        bool     active   = false;  // something (including its outline) may be visible here
+        bool     hit      = false;  // center ray hits
+        bool     interior = false;  // surrounded by hits at a similar depth: no outline in this block
+        uint32_t parts    = 0;      // parts that can come close to any ray of the block
+        float    hitZ     = 0.0f;
+        float    zNear    = 0.0f;   // no ray touches the surface in front of this depth
+        float    zStart   = 0.0f;   // rays only need marching between zStart and zEnd
+        float    zEnd     = 0.0f;
+    };
 
     struct RayHit {
         bool     hit       = false;
         float    zCam      = -1e6f; // Camera-space hit Z (higher = closer)
         float    minDist   = 1e6f;
+        float    zNear     = 0.0f;  // the ray stays more than AA_WINDOW_PX away from any surface outside [zFar, zNear]
+        float    zFar      = 0.0f;
         float    seamDist  = 1e6f;  // Exact continuous SDF distance to nearest OTHER material!
+        float    otherDist = 1e6f;  // True SDF distance of otherMat at posLocal (baseline for seam normal)
         uint8_t  mat       = MAT_NONE;
         uint8_t  otherMat  = MAT_NONE;
         uint32_t mask      = 0;
         float    aux       = 0.0f;
+        float    aoDist    = 1.0f;  // Scene distance slightly above the surface (only valid when seamDist < AO_RANGE)
         Vec3     posLocal  = {};
         Vec3     normalLoc = {};
         Vec3     normalCam = {};
@@ -533,7 +660,7 @@ private:
         float   aux      = 0.0f;
     };
 
-    MiniPool pool_{12};
+    MiniPool pool_{4};
 
     float pxPerUnit_ = 72.0f;
     float invPxPerUnit_ = 1.0f / 72.0f;
@@ -577,55 +704,78 @@ private:
     float partSphRad_[NUM_PARTS]{};
     float partPadRad_[NUM_PARTS]{};
     float partPadRadSq_[NUM_PARTS]{};
+    float zBackAll_ = 0.0f;                // camera depth behind every part
+
+    // Per-frame constants of the 8-lane SDFs
+    float   stepScale_ = 1.0f;   // ray length that is safe per unit of returned distance along the view direction
+    Capsule8 bodyCap_[3]{};
+    Capsule8 hornCap_[2][3]{};
+    Capsule8 tailCap_[3]{};
+    Dorsal8  spike_[3]{};
 
     int bufW_ = 0, bufH_ = 0;
-    std::vector<uint8_t> coarseState_;
-    std::vector<float>   coarseHitZ_;
+    std::vector<Block>   blocks_;
     std::vector<uint8_t> hitMask_;
     std::vector<uint8_t> matBuf_;
     std::vector<float>   alphaBuf_;
     std::vector<float>   depthBuf_;
+    std::vector<float>   aaNear_, aaFar_;  // depth window that sub-pixel rays of a silhouette pixel must search
     std::vector<Vec3>    posBuf_;
     std::vector<Vec3>    normBuf_;
     std::vector<Color3>  colBuf_;
     std::vector<Color3>  colSnap_;
     std::vector<float>   minDistPx_;
 
+    ShuPose    bodyPose_{};          // pose / options the cached body buffers were raymarched with
+    RenderOpts bodyOpts_{};
+    bool       bodyValid_ = false;
+
+    // True when the cached raymarch is still within bodyReuseTolPx of the requested pose.
+    // Always compared against the last RENDERED pose, so the error cannot build up over time.
+    bool canReuseBody(const ShuPose& p, const RenderOpts& o) const {
+        if (!bodyValid_ || o.bodyReuseTolPx <= 0.0f) return false;
+        const ShuPose& b = bodyPose_;
+        const RenderOpts& c = bodyOpts_;
+        if (o.width != c.width || o.height != c.height || o.scale != c.scale ||
+            o.cameraElevDeg != c.cameraElevDeg || o.stickerBorder != c.stickerBorder) return false;
+        if (std::fabs(o.subpixelX - c.subpixelX) > 0.02f || std::fabs(o.subpixelY - c.subpixelY) > 0.02f) return false;
+        if (p.expr != b.expr || std::fabs(p.eyeOpen - b.eyeOpen) > 0.01f || std::fabs(p.lookX - b.lookX) > 0.01f ||
+            std::fabs(p.lookY - b.lookY) > 0.01f || std::fabs(p.blush - b.blush) > 0.01f) return false;
+        auto ad = [](float x, float y) { return std::fabs(x - y); };
+        // Conservative visual-tolerance heuristic (character units) for surface displacement
+        float mv = 1.2f * ad(p.squashY, b.squashY) + 0.9f * ad(p.stretchXZ, b.stretchXZ)
+                 + 1.0f * std::fabs(wrapAngle(p.yaw - b.yaw)) + 1.2f * ad(p.pitch, b.pitch) + 1.2f * ad(p.roll, b.roll)
+                 + ad(p.bounceY, b.bounceY) + 2.0f * ad(p.longBean, b.longBean)
+                 + 0.65f * ad(p.tailWag, b.tailWag) + 0.60f * ad(p.tailLift, b.tailLift)
+                 + 0.7f * ad(p.hornWiggle, b.hornWiggle) + 0.3f * ad(p.fxRainbow, b.fxRainbow);
+        float ft = std::max({lengthSq(p.footFL - b.footFL), lengthSq(p.footFR - b.footFR),
+                             lengthSq(p.footBL - b.footBL), lengthSq(p.footBR - b.footBR)});
+        return (mv + std::sqrt(ft)) * pxPerUnit_ < o.bodyReuseTolPx;
+    }
+
     static uint8_t toByte(float v) {
         int iv = static_cast<int>(std::lround(clampf(v, 0.0f, 1.0f) * 255.0f));
         return static_cast<uint8_t>(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
     }
 
-    // Only seed from coarse block if all 4 neighbors hit at nearly the SAME depth (eliminates depth seams!)
-    bool bxSafeSmooth(int bx, int by, int cw, int ch) const {
-        if (bx <= 0 || by <= 0 || bx >= cw - 1 || by >= ch - 1) return false;
-        int idx = by * cw + bx;
-        if (coarseState_[idx - 1] != 2 || coarseState_[idx + 1] != 2 ||
-            coarseState_[idx - cw] != 2 || coarseState_[idx + cw] != 2) return false;
-        float z0 = coarseHitZ_[idx];
-        return std::fabs(coarseHitZ_[idx - 1] - z0) < 0.12f &&
-               std::fabs(coarseHitZ_[idx + 1] - z0) < 0.12f &&
-               std::fabs(coarseHitZ_[idx - cw] - z0) < 0.12f &&
-               std::fabs(coarseHitZ_[idx + cw] - z0) < 0.12f;
-    }
-
     void ensureBuffers(int W, int H) {
         if (W == bufW_ && H == bufH_) return;
-        bufW_ = W;
-        bufH_ = H;
         size_t n = static_cast<size_t>(W) * H;
         size_t cn = static_cast<size_t>((W + 3) >> 2) * ((H + 3) >> 2);
-        coarseState_.resize(cn);
-        coarseHitZ_.resize(cn);
+        blocks_.resize(cn);
         hitMask_.resize(n);
         matBuf_.resize(n);
         alphaBuf_.resize(n);
         depthBuf_.resize(n);
+        aaNear_.resize(n);
+        aaFar_.resize(n);
         posBuf_.resize(n);
         normBuf_.resize(n);
         colBuf_.resize(n);
         colSnap_.resize(n);
         minDistPx_.resize(n);
+        bufW_ = W;
+        bufH_ = H;
     }
 
     void prepareFrame(const ShuPose& pose, const RenderOpts& opts) {
@@ -742,6 +892,30 @@ private:
         Vec3 tUp = normalize(cross(tFwd, tRight));
         tailBasis_ = {tRight, tUp, tFwd};
 
+        // ---- 8-lane SDF constants (same shapes as the scalar SDFs below) ----
+        float rMid  = lerpf(0.455f, 0.450f, longAmt_);
+        float rRump = lerpf(0.285f, 0.395f, longAmt_);
+        bodyCap_[0] = Capsule8(pHead_, pMid_, 0.460f, rMid);
+        bodyCap_[1] = Capsule8(pMid_, pRump_, rMid, rRump);
+        bodyCap_[2] = Capsule8(pRump_, pTailTip_, lerpf(0.285f, 0.300f, longAmt_), 0.110f);
+        auto setHorn = [](Capsule8* c, const Vec3& base, const Vec3& mid, const Vec3& tip, const Vec3& fwd) {
+            c[0] = Capsule8(base, mid, 0.158f, 0.104f);
+            c[1] = Capsule8(mid, tip, 0.104f, 0.028f);
+            c[2] = Capsule8(lerp3(base, mid, 0.32f), fwd, 0.110f, 0.036f);
+        };
+        setHorn(hornCap_[0], hornBaseL_, hornMidL_, hornTipL_, hornFwdL_);
+        setHorn(hornCap_[1], hornBaseR_, hornMidR_, hornTipR_, hornFwdR_);
+        tailCap_[0] = Capsule8({0.0f, 0.05f, -0.14f}, {0.0f, 0.16f, -0.32f}, 0.135f, 0.095f);
+        tailCap_[1] = Capsule8({0.0f, 0.16f, -0.32f}, {0.0f, 0.30f, -0.39f}, 0.095f, 0.048f);
+        tailCap_[2] = Capsule8({0.0f, 0.30f, -0.39f}, {0.0f, 0.34f, -0.29f}, 0.048f, 0.022f);
+        Vec2 tri[3][3];
+        spikeTriangles(tri);
+        spike_[0] = Dorsal8(tri[0][0], tri[0][1], tri[0][2], 0.074f, 0.008f, 0.020f);
+        spike_[1] = Dorsal8(tri[1][0], tri[1][1], tri[1][2], 0.078f, 0.008f, 0.020f);
+        spike_[2] = Dorsal8(tri[2][0], tri[2][1], tri[2][2], 0.070f, 0.008f, 0.019f);
+        // Distances are scaled by the smallest body scale, but along the view ray the squash is usually far milder
+        stepScale_ = 1.0f / (scaleComp_ * length(Vec3{rayDirLocal_.x * invStXZ_, rayDirLocal_.y * invSqY_, rayDirLocal_.z * invStXZ_}));
+
         // ---- Camera-Space Bounding Spheres ----
         auto toCam = [&](const Vec3& pLoc) -> Vec3 {
             Vec3 q{pLoc.x * stXZ, pLoc.y * sqY, pLoc.z * stXZ};
@@ -761,8 +935,15 @@ private:
         partSphCam_[3] = toCam(lerp3(Vec3{0.0f, 0.88f, -0.10f}, Vec3{0.0f, 0.95f, -0.34f}, longAmt_));
         partSphRad_[3] = lerpf(0.60f, 0.90f, longAmt_) * maxScale;
 
-        partSphCam_[4] = toCam(lerp3(Vec3{0.0f, 0.08f, 0.00f}, Vec3{0.0f, 0.56f, 0.24f}, longAmt_));
-        partSphRad_[4] = lerpf(0.56f, 0.78f, longAmt_) * maxScale;
+        // Exact per-frame bounding sphere around all 4 feet (fixes Shock/SkidBrake splayed foot clipping!)
+        Vec3 footCenter = (footC_[0] + footC_[1] + footC_[2] + footC_[3]) * 0.25f;
+        float footMaxR = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            float rEll = std::max({footR_[i].x, footR_[i].y, footR_[i].z});
+            footMaxR = std::max(footMaxR, length(footC_[i] - footCenter) + rEll);
+        }
+        partSphCam_[4] = toCam(footCenter);
+        partSphRad_[4] = (footMaxR + 0.04f) * maxScale;
 
         partSphCam_[5] = toCam(tailAnchor_ + tailBasis_.mul({0.0f, 0.14f, -0.22f}));
         partSphRad_[5] = 0.48f * maxScale;
@@ -771,7 +952,7 @@ private:
         partSphRad_[6] = 0.42f * maxScale;
 
         allSphereCam_ = toCam(lerp3(Vec3{0.0f, 0.56f, -0.08f}, Vec3{0.0f, 0.90f, -0.04f}, longAmt_));
-        allSphereRad_ = lerpf(1.44f, 1.72f, longAmt_) * maxScale;
+        allSphereRad_ = lerpf(1.48f, 1.74f, longAmt_) * maxScale;
 
         charScreenCx_ = centerX_ + allSphereCam_.x * pxPerUnit_;
         charScreenCy_ = centerY_ - allSphereCam_.y * pxPerUnit_;
@@ -864,31 +1045,33 @@ private:
         }
     }
 
-    float evalSpikesSDF(const Vec3& q) const {
+    // Dorsal spike triangles {a, b, apex} as (z, y)
+    void spikeTriangles(Vec2 (&t)[3][3]) const {
         if (longAmt_ < 0.02f) {
             // Root Spike 1 base cleanly inside white crown (Y=0.68) so forward pitch never exposes bottom edge!
-            float d1 = sdDorsalTriangle(q, { 0.31f, 0.68f}, {-0.07f, 0.70f}, { 0.09f, 1.12f}, 0.074f, 0.008f, 0.020f);
-            float d2 = sdDorsalTriangle(q, { 0.08f, 0.70f}, {-0.35f, 0.64f}, {-0.17f, 1.15f}, 0.078f, 0.008f, 0.020f);
-            float d3 = sdDorsalTriangle(q, {-0.21f, 0.64f}, {-0.62f, 0.50f}, {-0.46f, 0.99f}, 0.070f, 0.008f, 0.019f);
-            return std::min({d1, d2, d3});
+            t[0][0] = { 0.31f, 0.68f}; t[0][1] = {-0.07f, 0.70f}; t[0][2] = { 0.09f, 1.12f};
+            t[1][0] = { 0.08f, 0.70f}; t[1][1] = {-0.35f, 0.64f}; t[1][2] = {-0.17f, 1.15f};
+            t[2][0] = {-0.21f, 0.64f}; t[2][1] = {-0.62f, 0.50f}; t[2][2] = {-0.46f, 0.99f};
         } else {
-            Vec2 a1 = {lerpf( 0.32f, -0.22f, longAmt_), lerpf(0.77f, 1.42f, longAmt_)};
-            Vec2 b1 = {lerpf(-0.07f, -0.25f, longAmt_), lerpf(0.78f, 1.08f, longAmt_)};
-            Vec2 c1 = {lerpf( 0.09f, -0.56f, longAmt_), lerpf(1.12f, 1.24f, longAmt_)};
-
-            Vec2 a2 = {lerpf( 0.08f, -0.24f, longAmt_), lerpf(0.78f, 1.12f, longAmt_)};
-            Vec2 b2 = {lerpf(-0.35f, -0.28f, longAmt_), lerpf(0.68f, 0.74f, longAmt_)};
-            Vec2 c2 = {lerpf(-0.17f, -0.60f, longAmt_), lerpf(1.15f, 0.92f, longAmt_)};
-
-            Vec2 a3 = {lerpf(-0.21f, -0.27f, longAmt_), lerpf(0.70f, 0.78f, longAmt_)};
-            Vec2 b3 = {lerpf(-0.62f, -0.32f, longAmt_), lerpf(0.54f, 0.42f, longAmt_)};
-            Vec2 c3 = {lerpf(-0.46f, -0.58f, longAmt_), lerpf(0.99f, 0.58f, longAmt_)};
-
-            float d1 = sdDorsalTriangle(q, a1, b1, c1, 0.074f, 0.008f, 0.020f);
-            float d2 = sdDorsalTriangle(q, a2, b2, c2, 0.078f, 0.008f, 0.020f);
-            float d3 = sdDorsalTriangle(q, a3, b3, c3, 0.070f, 0.008f, 0.019f);
-            return std::min({d1, d2, d3});
+            const float L = longAmt_;
+            t[0][0] = {lerpf( 0.32f, -0.22f, L), lerpf(0.77f, 1.42f, L)};
+            t[0][1] = {lerpf(-0.07f, -0.25f, L), lerpf(0.78f, 1.08f, L)};
+            t[0][2] = {lerpf( 0.09f, -0.56f, L), lerpf(1.12f, 1.24f, L)};
+            t[1][0] = {lerpf( 0.08f, -0.24f, L), lerpf(0.78f, 1.12f, L)};
+            t[1][1] = {lerpf(-0.35f, -0.28f, L), lerpf(0.68f, 0.74f, L)};
+            t[1][2] = {lerpf(-0.17f, -0.60f, L), lerpf(1.15f, 0.92f, L)};
+            t[2][0] = {lerpf(-0.21f, -0.27f, L), lerpf(0.70f, 0.78f, L)};
+            t[2][1] = {lerpf(-0.62f, -0.32f, L), lerpf(0.54f, 0.42f, L)};
+            t[2][2] = {lerpf(-0.46f, -0.58f, L), lerpf(0.99f, 0.58f, L)};
         }
+    }
+
+    float evalSpikesSDF(const Vec3& q) const {
+        Vec2 t[3][3];
+        spikeTriangles(t);
+        return std::min({sdDorsalTriangle(q, t[0][0], t[0][1], t[0][2], 0.074f, 0.008f, 0.020f),
+                         sdDorsalTriangle(q, t[1][0], t[1][1], t[1][2], 0.078f, 0.008f, 0.020f),
+                         sdDorsalTriangle(q, t[2][0], t[2][1], t[2][2], 0.070f, 0.008f, 0.019f)});
     }
 
     float evalFeetSDF(const Vec3& q) const {
@@ -948,63 +1131,6 @@ private:
         return d;
     }
 
-    // Evaluates closest part AND second-closest DIFFERENT material (for silky subpixel AA inner seams!)
-    PartEval evalScene(const Vec3& pLocal, uint32_t partMask) const {
-        Vec3 q{pLocal.x * invStXZ_, pLocal.y * invSqY_, pLocal.z * invStXZ_};
-
-        PartEval best;
-        auto consider = [&](float d, uint8_t m, float aux) {
-            if (d < best.d) {
-                if (best.mat != MAT_NONE && best.mat != m) {
-                    best.d2 = best.d;
-                    best.mat2 = best.mat;
-                }
-                best.d = d;
-                best.mat = m;
-                best.aux = aux;
-            } else if (m != best.mat && d < best.d2) {
-                best.d2 = d;
-                best.mat2 = m;
-            }
-        };
-
-        if (partMask & 1u) {
-            float dB = evalBodySDF(q) * scaleComp_;
-            consider(dB, MAT_BODY, 0.0f);
-        }
-        if (partMask & 2u) {
-            // CRITICAL: compute evalHornsSDF BEFORE calling consider() (MSVC evaluates args right-to-left!)
-            float g = 0.0f;
-            float dH = evalHornsSDF(q, g) * scaleComp_;
-            consider(dH, MAT_HORN, g);
-        }
-        if (partMask & 4u) {
-            float dBe = evalBeadsSDF(q) * scaleComp_;
-            consider(dBe, MAT_BEAD, 0.0f);
-        }
-        if (partMask & 8u) {
-            float dS = evalSpikesSDF(q) * scaleComp_;
-            consider(dS, MAT_SPIKE, 0.0f);
-        }
-        if (partMask & 16u) {
-            float dF = evalFeetSDF(q) * scaleComp_;
-            consider(dF, MAT_FOOT, 0.0f);
-        }
-        if (partMask & 32u) {
-            // CRITICAL: compute evalTailCloudSDF BEFORE calling consider() so tail swirl is preserved!
-            float sw = 0.0f;
-            float dT = evalTailCloudSDF(q, sw) * scaleComp_;
-            consider(dT, MAT_TAIL, sw);
-        }
-        if (partMask & 64u) {
-            float dLT = 1e6f, tagEdge = 1.0f;
-            uint8_t mLT = MAT_TAG;
-            evalLeftTagSDF(q, dLT, mLT, tagEdge);
-            consider(dLT * scaleComp_, mLT, tagEdge);
-        }
-        return best;
-    }
-
     // Fast single-part scalar distance for ultra-fast 3-tap normals (3x-4x fewer SDF evals!)
     float evalSinglePartDist(const Vec3& pLocal, uint8_t mat) const {
         Vec3 q{pLocal.x * invStXZ_, pLocal.y * invSqY_, pLocal.z * invStXZ_};
@@ -1030,180 +1156,426 @@ private:
         return normalize({nx, ny, nz});
     }
 
-    float evalDistOnly(const Vec3& pLocal, uint32_t partMask) const {
-        Vec3 q{pLocal.x * invStXZ_, pLocal.y * invSqY_, pLocal.z * invStXZ_};
-        float best = 1e6f;
-        if (partMask & 1u)  { float d = evalBodySDF(q) * scaleComp_; if (d < best) best = d; }
-        if (partMask & 2u)  { float g = 0.0f; float d = evalHornsSDF(q, g) * scaleComp_; if (d < best) best = d; }
-        if (partMask & 4u)  { float d = evalBeadsSDF(q) * scaleComp_; if (d < best) best = d; }
-        if (partMask & 8u)  { float d = evalSpikesSDF(q) * scaleComp_; if (d < best) best = d; }
-        if (partMask & 16u) { float d = evalFeetSDF(q) * scaleComp_; if (d < best) best = d; }
-        if (partMask & 32u) { float d = evalTailCloudDistOnly(q) * scaleComp_; if (d < best) best = d; }
-        if (partMask & 64u) { float d = 1e6f, te = 0.0f; uint8_t m = 0; evalLeftTagSDF(q, d, m, te); d *= scaleComp_; if (d < best) best = d; }
+    // ---- 8-lane distance evaluation (mirrors the scalar part SDFs above, q = squash-normalized local space) ----
+    static constexpr float AO_RANGE  = 0.22f;
+    static constexpr float AO_HEIGHT = 0.065f;
+    static constexpr float AA_WINDOW_PX = 1.0f;
+
+    F8 evalBody8(const V8& q) const {
+        F8 frontWeight = smoothstep8(-0.35f, 0.35f, q.z) * F8(1.0f - longAmt_);
+        F8 cheekWide = F8(1.0f) + F8(0.070f) * smoothstep8(0.58f, 0.12f, q.y) * frontWeight;
+        V8 qs{q.x / cheekWide, q.y, q.z};
+        F8 d = smin8(sdEllipsoid8(qs - pHead_, {0.505f, 0.450f, 0.480f}), bodyCap_[0].dist(qs), 0.18f);
+        d = smin8(d, bodyCap_[1].dist(qs), 0.18f);
+        d = smin8(d, bodyCap_[2].dist(qs), 0.15f);
+        if (longAmt_ < 0.95f) {
+            d = lerp8(smax8(d, F8(0.052f) - q.y, 0.13f), d, F8(longAmt_));
+        }
+        return d * F8(0.94f);
+    }
+
+    static F8 evalHorn8(const V8& q, const Capsule8* c) {
+        return smin8(smin8(c[0].dist(q), c[1].dist(q), 0.042f), c[2].dist(q), 0.068f);
+    }
+
+    F8 evalFeet8(const V8& q) const {
+        F8 d = sdEllipsoid8(q - footC_[0], footR_[0]);
+        for (int i = 1; i < 4; ++i) d = min8(d, sdEllipsoid8(q - footC_[i], footR_[i]));
+        return d;
+    }
+
+    F8 evalTail8(const V8& q) const {
+        V8 pt = mulT8(tailBasis_, q - tailAnchor_);
+        F8 dSweep = smin8(smin8(tailCap_[0].dist(pt), tailCap_[1].dist(pt), 0.055f), tailCap_[2].dist(pt), 0.040f);
+        F8 d = smin8(sdEllipsoid8(pt - Vec3{0.0f, 0.03f, -0.13f}, {0.175f, 0.145f, 0.165f}), dSweep, 0.065f);
+        d = smin8(d, sdEllipsoid8(pt - Vec3{0.0f, -0.02f, -0.26f}, {0.135f, 0.095f, 0.110f}), 0.055f);
+        V8 sym{abs8(pt.x), pt.y, pt.z};
+        return smin8(d, sdEllipsoid8(sym - Vec3{0.105f, 0.060f, -0.18f}, {0.095f, 0.105f, 0.125f}), 0.055f);
+    }
+
+    F8 evalCord8(const V8& q) const {
+        return sdTorusY8(mulT8(leftCordBasis_, q - leftCordCenter_), 0.144f, 0.018f);
+    }
+
+    F8 evalTag8(const V8& q) const {
+        V8 pt = mulT8(leftTagBasis_, q - leftTagAnchor_);
+        pt.y = pt.y + F8(0.232f);
+        return sdRoundBox8(pt, {0.010f, 0.228f, 0.070f}, 0.005f);
+    }
+
+    F8 evalPart8(int part, const V8& q) const {
+        F8 d;
+        switch (part) {
+            case 0:  d = evalBody8(q); break;
+            case 1:  d = min8(evalHorn8(q, hornCap_[0]), evalHorn8(q, hornCap_[1])); break;
+            case 2:  d = sdBeadRing13x8(mulT8(rightBeadBasis_, q - rightBeadCenter_), 0.170f, 0.048f); break;
+            case 3:  d = min8(min8(spike_[0].dist(q), spike_[1].dist(q)), spike_[2].dist(q)); break;
+            case 4:  d = evalFeet8(q); break;
+            case 5:  d = evalTail8(q); break;
+            default: d = min8(evalCord8(q), evalTag8(q)); break;
+        }
+        return d * F8(scaleComp_);
+    }
+
+    F8 evalDist8(uint32_t parts, const V8& q) const {
+        F8 best(1e6f);
+        for (int i = 0; i < NUM_PARTS; ++i) {
+            if (parts & (1u << i)) best = min8(best, evalPart8(i, q));
+        }
         return best;
     }
 
-    // Camera-Z invariant coarse pre-march
-    bool traceCoarse(float cx, float cy, float& outHitZCam, float& outMinD) const {
-        uint32_t mask = 0;
-        float zFront = -1e6f, zBack = 1e6f;
+    // Same distance, but skips parts whose bounding sphere is already farther away than the best part so far
+    F8 evalCulled8(uint32_t parts, const V8& q, F8 camX, F8 camY, F8 camZ, int live) const {
+        F8 best(1e6f);
         for (int i = 0; i < NUM_PARTS; ++i) {
-            float dx = cx - partSphCam_[i].x;
-            float dy = cy - partSphCam_[i].y;
-            float r2 = dx * dx + dy * dy;
-            float pr = partPadRad_[i] + invPxPerUnit_ * 2.5f;
-            if (r2 <= pr * pr) {
-                mask |= (1u << i);
-                float hc = std::sqrt(pr * pr - r2);
-                float pf = partSphCam_[i].z + hc;
-                float pb = partSphCam_[i].z - hc;
-                if (pf > zFront) zFront = pf;
-                if (pb < zBack)  zBack  = pb;
-            }
+            if (!(parts & (1u << i))) continue;
+            F8 dx = camX - F8(partSphCam_[i].x), dy = camY - F8(partSphCam_[i].y), dz = camZ - F8(partSphCam_[i].z);
+            F8 reach = best + F8(partSphRad_[i] + 0.15f);   // margin: a few parts poke slightly out of their sphere
+            if (!(bits8(lt8(dx * dx + dy * dy + dz * dz, reach * reach)) & live)) continue;
+            best = min8(best, evalPart8(i, q));
         }
-        if (mask == 0) { outMinD = 1e6f; return false; }
-
-        float tMax = (zFront - zBack) + 0.04f;
-        Vec3 roLoc = camToLocal_.mul(Vec3{cx, cy, zFront} - rootOffsetCam_);
-
-        float t = 0.0f, minD = 1e6f;
-        for (int step = 0; step < 20; ++step) {
-            float d = evalDistOnly(roLoc + rayDirLocal_ * t, mask);
-            if (d < minD) minD = d;
-            if (d < 0.005f) {
-                outHitZCam = zFront - t;
-                outMinD = 0.0f;
-                return true;
-            }
-            t += d * 0.98f;
-            if (t > tMax) break;
-        }
-        outMinD = minD;
-        return false;
+        return best;
     }
 
-    // Exact raymarcher with camera-Z seeding + 3-step analytical minDist refinement on missed rays!
-    RayHit traceRay(float cx, float cy, float seedZCam, float outlinePadWorld, bool refineOutline) const {
-        RayHit res;
-        uint32_t mask = 0;
-        float zFront = -1e6f, zBack = 1e6f;
-
-        if (outlinePadWorld > 0.0f) {
-            for (int i = 0; i < NUM_PARTS; ++i) {
-                float dx = cx - partSphCam_[i].x;
-                float dy = cy - partSphCam_[i].y;
-                float r2 = dx * dx + dy * dy;
-                if (r2 <= partPadRadSq_[i]) {
-                    mask |= (1u << i);
-                    float hc = std::sqrt(partPadRadSq_[i] - r2);
-                    float pf = partSphCam_[i].z + hc;
-                    float pb = partSphCam_[i].z - hc;
-                    if (pf > zFront) zFront = pf;
-                    if (pb < zBack)  zBack  = pb;
-                }
-            }
-        } else {
-            for (int i = 0; i < NUM_PARTS; ++i) {
-                float dx = cx - partSphCam_[i].x;
-                float dy = cy - partSphCam_[i].y;
-                float r2 = dx * dx + dy * dy;
-                float rsq = partSphRad_[i] * partSphRad_[i];
-                if (r2 <= rsq) {
-                    mask |= (1u << i);
-                    float hc = std::sqrt(rsq - r2);
-                    float pf = partSphCam_[i].z + hc;
-                    float pb = partSphCam_[i].z - hc;
-                    if (pf > zFront) zFront = pf;
-                    if (pb < zBack)  zBack  = pb;
-                }
-            }
+    static int partOf(uint8_t mat) {
+        switch (mat) {
+            case MAT_HORN:  return 1;
+            case MAT_BEAD:  return 2;
+            case MAT_SPIKE: return 3;
+            case MAT_FOOT:  return 4;
+            case MAT_TAIL:  return 5;
+            case MAT_CORD:
+            case MAT_TAG:   return 6;
+            default:        return 0;
         }
-        if (mask == 0) return res;
-
-        float tMax = (zFront - zBack) + 0.04f;
-        Vec3 roLoc = camToLocal_.mul(Vec3{cx, cy, zFront} - rootOffsetCam_);
-
-        // Convert camera-Z seed cleanly to local ray distance t!
-        float t = 0.0f;
-        if (seedZCam < 1e5f && seedZCam < zFront) {
-            t = clampf(zFront - seedZCam, 0.0f, tMax * 0.65f);
-        }
-
-        float minD = 1e6f;
-        float tAtMin = t;
-        // March using ultra-fast scalar evalDistOnly() (skips d2, horn gradient, tail atan2, tag edge!),
-        // then call full evalScene() ONCE on hit!
-        for (int step = 0; step < 48; ++step) {
-            Vec3 p = roLoc + rayDirLocal_ * t;
-            float d = evalDistOnly(p, mask);
-            if (d < minD) {
-                minD = d;
-                tAtMin = t;
-            }
-            if (d < 0.0028f) {
-                PartEval ev = evalScene(p, mask);
-                res.hit = true;
-                res.zCam = zFront - t;
-                res.minDist = 0.0f;
-                res.mat = ev.mat;
-                res.otherMat = ev.mat2;
-                res.seamDist = std::max(0.0f, ev.d2 - ev.d);
-                res.mask = mask;
-                res.aux = ev.aux;
-                res.posLocal = p;
-                res.normalLoc = calcNormalFast(p, ev.mat, ev.d);
-                res.normalCam = normalize(localToCam_.mul(res.normalLoc));
-                return res;
-            }
-            t += std::max(d * 0.96f, 0.006f);
-            if (t > tMax) break;
-        }
-
-        // 2-step exact local minimum refinement around tAtMin -> mathematically smooth, zero-jaggy outer outline!
-        if (refineOutline && minD < outlinePadWorld * 1.15f) {
-            float stepR = std::max(minD * 0.70f, 0.012f);
-            for (int r = 0; r < 2; ++r) {
-                float tL = std::max(0.0f, tAtMin - stepR);
-                float tR = std::min(tMax, tAtMin + stepR);
-                float dL = evalDistOnly(roLoc + rayDirLocal_ * tL, mask);
-                float dR = evalDistOnly(roLoc + rayDirLocal_ * tR, mask);
-                if (dL < minD) { minD = dL; tAtMin = tL; }
-                if (dR < minD) { minD = dR; tAtMin = tR; }
-                stepR *= 0.45f;
-            }
-            if (minD < 0.0028f) {
-                Vec3 p = roLoc + rayDirLocal_ * tAtMin;
-                PartEval ev = evalScene(p, mask);
-                res.hit = true;
-                res.zCam = zFront - tAtMin;
-                res.minDist = 0.0f;
-                res.mat = ev.mat;
-                res.otherMat = ev.mat2;
-                res.seamDist = std::max(0.0f, ev.d2 - ev.d);
-                res.mask = mask;
-                res.aux = ev.aux;
-                res.posLocal = p;
-                res.normalLoc = calcNormalFast(p, ev.mat, ev.d);
-                res.normalCam = normalize(localToCam_.mul(res.normalLoc));
-                return res;
-            }
-        }
-
-        res.minDist = minD;
-        return res;
     }
 
-    Vec3 calcNormal(const Vec3& p, uint32_t mask) const {
-        constexpr float e = 0.0038f;
-        const Vec3 k0{ 1, -1, -1};
-        const Vec3 k1{-1, -1,  1};
-        const Vec3 k2{-1,  1, -1};
-        const Vec3 k3{ 1,  1,  1};
-        Vec3 n = k0 * evalDistOnly(p + k0 * e, mask)
-               + k1 * evalDistOnly(p + k1 * e, mask)
-               + k2 * evalDistOnly(p + k2 * e, mask)
-               + k3 * evalDistOnly(p + k3 * e, mask);
-        return normalize(n);
+    V8 toNormalized(const V8& p) const { return {p.x * F8(invStXZ_), p.y * F8(invSqY_), p.z * F8(invStXZ_)}; }
+
+    // Rays in squash-normalized local space; t runs away from the camera starting at camera depth zOrigin
+    struct Rays8 {
+        V8 o;
+        Vec3 d;
+        V8 at(F8 t) const { return {o.x + F8(d.x) * t, o.y + F8(d.y) * t, o.z + F8(d.z) * t}; }
+    };
+
+    V8 camToLocal8(F8 x, F8 y, F8 z) const {
+        F8 lx = x - F8(rootOffsetCam_.x), ly = y - F8(rootOffsetCam_.y), lz = z - F8(rootOffsetCam_.z);
+        const Mat3& m = camToLocal_;
+        return {lx * F8(m.c0.x) + ly * F8(m.c1.x) + lz * F8(m.c2.x),
+                lx * F8(m.c0.y) + ly * F8(m.c1.y) + lz * F8(m.c2.y),
+                lx * F8(m.c0.z) + ly * F8(m.c1.z) + lz * F8(m.c2.z)};
+    }
+
+    Rays8 makeRays(F8 x, F8 y, F8 zOrigin) const {
+        return {toNormalized(camToLocal8(x, y, zOrigin)),
+                {rayDirLocal_.x * invStXZ_, rayDirLocal_.y * invSqY_, rayDirLocal_.z * invStXZ_}};
+    }
+
+    // Radius of the cone that contains every ray of a 4x4 block (pixel centers 2.12 px, sub-pixel samples 2.47 px)
+    float blockRadius() const { return 2.50f * invPxPerUnit_; }
+
+    // Marches 8 block cones front to back. The threshold drops in stages: (0) nothing incl. outline near any ray,
+    // (1) no surface near any ray, (2) the plain center ray, which finds the block's hit depth.
+    void coneMarch8(int n, const float* cx, const float* cy, float outlinePad, Block* const* out) const {
+        float ax[8] = {}, ay[8] = {};
+        std::copy(cx, cx + n, ax);
+        std::copy(cy, cy + n, ay);
+        F8 X = F8::load(ax), Y = F8::load(ay);
+        const float rad = blockRadius();
+        // 0.90f keeps cone steps strictly conservative even on the steepest tapered horn capsule (|grad| <= 1.05)
+        const F8 safe(0.90f * stepScale_);
+
+        F8 zf(-1e6f), zb(1e6f);
+        uint32_t parts = 0;
+        for (int i = 0; i < NUM_PARTS; ++i) {
+            F8 dx = X - F8(partSphCam_[i].x), dy = Y - F8(partSphCam_[i].y);
+            float pr = partPadRad_[i] + rad;
+            F8 rem = F8(pr * pr) - (dx * dx + dy * dy);
+            F8 in = gt8(rem, F8(0.0f));
+            if (!(bits8(in) & ((1 << n) - 1))) continue;
+            parts |= 1u << i;
+            F8 hc = sqrt8(max8(rem, F8(0.0f)));
+            zf = sel8(in, max8(zf, F8(partSphCam_[i].z) + hc), zf);
+            zb = sel8(in, min8(zb, F8(partSphCam_[i].z) - hc), zb);
+        }
+        int live = bits8(gt8(zf, zb)) & ((1 << n) - 1);
+        if (!live) return;
+
+        const Rays8 rays = makeRays(X, Y, zf);
+        const F8 tMax = zf - zb;
+        F8 t(0.0f), tOuter(0.0f), tNear(0.0f), minD(1e6f);
+        F8 limit(rad + outlinePad);
+        int stage0 = live, stage1 = 0, hits = 0, seen = 0;
+        for (int step = 0; step < 40 && live; ++step) {
+            F8 d = evalCulled8(parts, rays.at(t), X, Y, zf - t, live);
+            F8 lm = maskFromBits8(live);
+            minD = sel8(lm, min8(minD, d), minD);
+            F8 room = d - limit;
+            int close = bits8(lt8(room, sel8(maskFromBits8(stage0 | stage1), F8(0.015f), F8(0.005f)))) & live;
+            int done = close & ~(stage0 | stage1);      // stage 2: the center ray itself touches the surface
+            hits |= done;
+            int up0 = close & stage0, up1 = close & stage1;
+            if (up0) { F8 m = maskFromBits8(up0); tOuter = sel8(m, t, tOuter); tNear = sel8(m, t, tNear); limit = sel8(m, F8(rad), limit); }
+            if (up1) { F8 m = maskFromBits8(up1); tNear = sel8(m, t, tNear); limit = sel8(m, F8(0.0f), limit); }
+            seen |= up0;
+            stage0 &= ~up0;
+            stage1 = (stage1 & ~up1) | up0;
+            live &= ~done;
+            t = sel8(maskFromBits8(live & ~close), t + room * safe, t);
+            live &= ~bits8(gt8(t, tMax));
+        }
+        // Lanes that ran out of steps are still valid (every step was safe): keep them active from where they stopped
+        F8 stuck = maskFromBits8(live & stage0);
+        tOuter = sel8(stuck, t, tOuter);
+        tNear = sel8(stuck, t, tNear);
+        seen |= live & stage0;
+
+        float z0[8], zn[8], zh[8], zb8[8];
+        (zf - tOuter).store(z0); (zf - tNear).store(zn); (zf - t).store(zh); zb.store(zb8);
+        for (int k = 0; k < n; ++k) {
+            if (!(seen & (1 << k))) continue;
+            Block& b = *out[k];
+            b.active = true;
+            b.hit = (hits >> k) & 1;
+            b.hitZ = zh[k];
+            b.zNear = zn[k];
+            b.zStart = z0[k];
+            b.zEnd = zb8[k];
+            b.parts = parts;
+        }
+    }
+
+    // Second look at active blocks: trims the empty space behind the character and drops parts no ray can reach.
+    void boundBlocks8(int n, const float* cx, const float* cy, float outlinePad, Block* const* bl) const {
+        float ax[8] = {}, ay[8] = {}, z0[8] = {}, z1[8] = {};
+        int inner = 0;
+        uint32_t parts = 0;
+        for (int k = 0; k < n; ++k) {
+            Block& b = *bl[k];
+            if (b.interior) {
+                inner |= 1 << k;
+                b.zStart = b.zNear;
+                b.zEnd = b.hitZ - 0.15f;
+            }
+            ax[k] = cx[k]; ay[k] = cy[k]; z0[k] = b.zStart; z1[k] = b.zEnd;
+            parts |= b.parts;
+        }
+        const F8 zs = F8::load(z0);
+        const F8 X = F8::load(ax), Y = F8::load(ay);
+        const Rays8 rays = makeRays(X, Y, zs);
+        const float keep = blockRadius() + outlinePad;
+        F8 tEnd = zs - F8::load(z1);
+
+        int live = ((1 << n) - 1) & ~inner;
+        for (int step = 0; step < 16 && live; ++step) {
+            F8 room = evalCulled8(parts, rays.at(tEnd), X, Y, zs - tEnd, live) - F8(keep);
+            live &= bits8(gt8(room, F8(0.015f))) & bits8(gt8(tEnd, F8(0.0f)));
+            tEnd = sel8(maskFromBits8(live), tEnd - room * F8(0.90f * stepScale_), tEnd);
+        }
+        tEnd = max8(tEnd, F8(0.0f));
+
+        // A part whose distance at a segment midpoint exceeds the half length + cone radius + Lipschitz slack is out of reach
+        constexpr int SEGS = 4;
+        const F8 half = tEnd * F8(0.5f / SEGS);
+        const F8 reach = half * F8(1.0f / (0.90f * stepScale_)) + F8(keep + 0.025f);
+        int used[NUM_PARTS] = {};
+        for (int s = 0; s < SEGS; ++s) {
+            V8 q = rays.at(half * F8(2.0f * s + 1.0f));
+            for (int i = 0; i < NUM_PARTS; ++i) {
+                if (parts & (1u << i)) used[i] |= bits8(lt8(evalPart8(i, q), reach));
+            }
+        }
+        float te[8];
+        tEnd.store(te);
+        for (int k = 0; k < n; ++k) {
+            Block& b = *bl[k];
+            b.zEnd = b.zStart - te[k];
+            b.parts = 0;
+            for (int i = 0; i < NUM_PARTS; ++i) b.parts |= ((used[i] >> k) & 1u) << i;
+            if (!b.parts) b.active = false;
+        }
+    }
+
+    // Raymarch the lanes in `lanes` between camera depths z0 and z1, considering only `parts`.
+    // pad > 0 marks outline rays, whose closest approach (minDist) is refined for the smooth outline.
+    int traceRays8(int lanes, F8 X, F8 Y, F8 z0, F8 z1, uint32_t parts, float pad, bool primary, RayHit* out) const {
+        const Rays8 rays = makeRays(X, Y, z0);
+        const F8 tMax = z0 - z1;
+        const F8 stepK(0.94f * stepScale_);
+        const F8 window(AA_WINDOW_PX * invPxPerUnit_);
+        F8 t(0.0f), minD(1e6f), tMin(0.0f), tNear(0.0f), tFar = tMax;
+        int live = lanes, hits = 0, inside = 0;
+        for (int step = 0; step < 64 && live; ++step) {
+            F8 d = evalDist8(parts, rays.at(t));
+            F8 closer = and8(maskFromBits8(live), lt8(d, minD));
+            minD = sel8(closer, d, minD);
+            tMin = sel8(closer, t, tMin);
+            // Remember the last sample before and the first sample after the ray comes close to a surface
+            int nearNow = bits8(lt8(d, window)) & live;
+            int away = live & ~nearNow;
+            tNear = sel8(maskFromBits8(away & ~inside), t, tNear);
+            tFar = sel8(maskFromBits8(nearNow), tMax, tFar);
+            tFar = sel8(maskFromBits8(away & inside), min8(tFar, t), tFar);
+            inside |= nearNow;
+            int h = bits8(lt8(d, F8(0.0028f))) & live;
+            hits |= h;
+            live &= ~h;
+            t = sel8(maskFromBits8(live), t + max8(d * stepK, F8(0.006f)), t);
+            live &= ~bits8(gt8(t, tMax));
+        }
+
+        // Local minimum refinement around tMin -> mathematically smooth, zero-jaggy outer outline!
+        if (pad > 0.0f) {
+            int ref = bits8(lt8(minD, F8(pad * 1.15f))) & lanes & ~hits;
+            if (ref) {
+                F8 rm = maskFromBits8(ref);
+                F8 stepR = max8(minD * F8(0.70f), F8(0.012f));
+                for (int r = 0; r < 2; ++r) {
+                    F8 tL = max8(tMin - stepR, F8(0.0f));
+                    F8 tR = min8(tMin + stepR, tMax);
+                    F8 dL = evalDist8(parts, rays.at(tL));
+                    F8 dR = evalDist8(parts, rays.at(tR));
+                    F8 c = and8(rm, lt8(dL, minD));
+                    minD = sel8(c, dL, minD); tMin = sel8(c, tL, tMin);
+                    c = and8(rm, lt8(dR, minD));
+                    minD = sel8(c, dR, minD); tMin = sel8(c, tR, tMin);
+                    stepR = stepR * F8(0.45f);
+                }
+                int h = bits8(lt8(minD, F8(0.0028f))) & ref;
+                t = sel8(maskFromBits8(h), tMin, t);
+                hits |= h;
+            }
+        }
+
+        if (hits) resolveHits8(hits, X, Y, z0 - t, parts, pad, primary, out);
+        if (primary) {
+            float md[8], zn[8], zf[8];
+            minD.store(md); (z0 - tNear).store(zn); (z0 - tFar).store(zf);
+            for (int k = 0; k < 8; ++k) {
+                if (!(lanes & (1 << k))) continue;
+                if (!out[k].hit) out[k].minDist = md[k];
+                out[k].zNear = zn[k];
+                out[k].zFar = zf[k];
+            }
+        }
+        return hits;
+    }
+
+    // Material, seam distance, normal and AO probe for all hit lanes at once
+    void resolveHits8(int hits, F8 X, F8 Y, F8 Z, uint32_t parts, float pad, bool primary, RayHit* out) const {
+        const V8 p = camToLocal8(X, Y, Z);
+        const V8 q = toNormalized(p);
+
+        // Part membership per lane via the bounding spheres (drives seams and AO)
+        float dist[NUM_PARTS + 1][8];     // [6] = cord, [7] = tag
+        int   member[NUM_PARTS];
+        for (int i = 0; i < NUM_PARTS; ++i) {
+            F8 dx = X - F8(partSphCam_[i].x), dy = Y - F8(partSphCam_[i].y);
+            float r2 = pad > 0.0f ? partPadRadSq_[i] : partSphRad_[i] * partSphRad_[i];
+            member[i] = bits8(lt8(dx * dx + dy * dy, F8(r2))) & hits;
+            if (!member[i] && !(parts & (1u << i))) continue;
+            F8 d;
+            if (i < 6) {
+                d = evalPart8(i, q);
+                d.store(dist[i]);
+            } else {
+                F8 cord = evalCord8(q) * F8(scaleComp_), tag = evalTag8(q) * F8(scaleComp_);
+                cord.store(dist[6]);
+                tag.store(dist[7]);
+                d = min8(cord, tag);
+            }
+            // Paws can poke out of their bounding sphere (Shock, SkidBrake): the part that was hit always counts
+            member[i] |= bits8(lt8(d, F8(0.003f))) & hits;
+        }
+
+        static constexpr uint8_t PART_MAT[6] = {MAT_BODY, MAT_HORN, MAT_BEAD, MAT_SPIKE, MAT_FOOT, MAT_TAIL};
+        float px[8], py[8], pz[8], zc[8], d0[8] = {};
+        p.x.store(px); p.y.store(py); p.z.store(pz); Z.store(zc);
+        int normalOf[NUM_PARTS] = {};     // lanes whose surface belongs to part i
+        int aoLanes = 0;
+        for (int k = 0; k < 8; ++k) {
+            const int bit = 1 << k;
+            if (!(hits & bit)) continue;
+            RayHit& h = out[k];
+            h = RayHit{};
+            PartEval best;
+            auto consider = [&](float d, uint8_t m) {
+                if (d < best.d) {
+                    if (best.mat != MAT_NONE && best.mat != m) { best.d2 = best.d; best.mat2 = best.mat; }
+                    best.d = d;
+                    best.mat = m;
+                } else if (m != best.mat && d < best.d2) {
+                    best.d2 = d;
+                    best.mat2 = m;
+                }
+            };
+            for (int i = 0; i < 6; ++i) {
+                if (member[i] & bit) { h.mask |= 1u << i; consider(dist[i][k], PART_MAT[i]); }
+            }
+            if (member[6] & bit) {
+                h.mask |= 1u << 6;
+                bool cord = dist[6][k] < dist[7][k];
+                consider(cord ? dist[6][k] : dist[7][k], cord ? MAT_CORD : MAT_TAG);
+            }
+            h.hit = true;
+            h.minDist = 0.0f;
+            h.zCam = zc[k];
+            h.mat = best.mat;
+            h.otherMat = best.mat2;
+            h.seamDist = std::max(0.0f, best.d2 - best.d);
+            h.otherDist = best.d2;
+            h.posLocal = {px[k], py[k], pz[k]};
+            d0[k] = best.d;
+            normalOf[partOf(best.mat)] |= bit;
+
+            const Vec3 ql{px[k] * invStXZ_, py[k] * invSqY_, pz[k] * invStXZ_};
+            if (h.mat == MAT_HORN) {
+                evalHornsSDF(ql, h.aux);
+            } else if (h.mat == MAT_TAIL) {
+                evalTailCloudSDF(ql, h.aux);
+            } else if (h.mat == MAT_TAG) {
+                float d; uint8_t m;
+                evalLeftTagSDF(ql, d, m, h.aux);
+            }
+            if (primary && h.seamDist < AO_RANGE && (h.mask & (h.mask - 1u)) != 0u) aoLanes |= bit;
+        }
+
+        // Forward-difference normals, evaluated only on the part that was hit
+        constexpr float e = 0.0035f;
+        F8 nx(0.0f), ny(1.0f), nz(0.0f);
+        const F8 base = F8::load(d0);
+        for (int i = 0; i < NUM_PARTS; ++i) {
+            if (!normalOf[i]) continue;
+            F8 m = maskFromBits8(normalOf[i]);
+            nx = sel8(m, evalPart8(i, {q.x + F8(e * invStXZ_), q.y, q.z}) - base, nx);
+            ny = sel8(m, evalPart8(i, {q.x, q.y + F8(e * invSqY_), q.z}) - base, ny);
+            nz = sel8(m, evalPart8(i, {q.x, q.y, q.z + F8(e * invStXZ_)}) - base, nz);
+        }
+        F8 len = len3(nx, ny, nz);
+        F8 valid = gt8(len, F8(1e-6f));
+        F8 inv = F8(1.0f) / max8(len, F8(1e-6f));
+        nx = sel8(valid, nx * inv, F8(0.0f));
+        ny = sel8(valid, ny * inv, F8(1.0f));
+        nz = sel8(valid, nz * inv, F8(0.0f));
+
+        float ao[8];
+        if (aoLanes) {
+            V8 qa = toNormalized({p.x + nx * F8(AO_HEIGHT), p.y + ny * F8(AO_HEIGHT), p.z + nz * F8(AO_HEIGHT)});
+            F8 d(1e6f);
+            for (int i = 0; i < NUM_PARTS; ++i) {
+                if (member[i] & aoLanes) d = sel8(maskFromBits8(member[i]), min8(d, evalPart8(i, qa)), d);
+            }
+            d.store(ao);
+        }
+        nx.store(px); ny.store(py); nz.store(pz);
+        for (int k = 0; k < 8; ++k) {
+            if (!(hits & (1 << k))) continue;
+            out[k].normalLoc = {px[k], py[k], pz[k]};
+            out[k].normalCam = normalize(localToCam_.mul(out[k].normalLoc));
+            if (aoLanes & (1 << k)) out[k].aoDist = ao[k];
+        }
     }
 
     static float sdSeg2D(const Vec2& p, const Vec2& a, const Vec2& b) {
@@ -1448,9 +1820,8 @@ private:
 
         float ao = 1.0f;
         // Skip redundant AO eval when far from any other part (major speedup on smooth white body!)
-        if (computeAO && h.seamDist < 0.22f && (h.mask & (h.mask - 1u)) != 0u) {
-            float d1 = evalDistOnly(h.posLocal + h.normalLoc * 0.065f, h.mask);
-            ao = clampf(0.50f + 0.50f * clampf(d1 / 0.065f, 0.0f, 1.0f), 0.54f, 1.0f);
+        if (computeAO && h.seamDist < AO_RANGE && (h.mask & (h.mask - 1u)) != 0u) {
+            ao = clampf(0.50f + 0.50f * clampf(h.aoDist / AO_HEIGHT, 0.0f, 1.0f), 0.54f, 1.0f);
         }
 
         float bellyAO = smoothstep(-0.85f, 0.25f, h.normalLoc.y);
@@ -1483,8 +1854,8 @@ private:
         // Exact continuous SDF material-seam anti-aliased cel ink line (gated to true intersections only!)
         float seamWidth = std::max(0.011f, aaWorld * 1.25f);
         if (h.seamDist < seamWidth && h.otherMat != MAT_NONE) {
-            // Compute normal of the second material to gate out parallel/tangent grazing surfaces!
-            Vec3 n2 = calcNormalFast(h.posLocal, h.otherMat, h.seamDist);
+            // Compute normal of the second material using its TRUE baseline distance at posLocal!
+            Vec3 n2 = calcNormalFast(h.posLocal, h.otherMat, h.otherDist);
             float ndot = dot(h.normalLoc, n2);
             if (ndot < 0.65f) {
                 float normSep = std::max(length(h.normalLoc - n2), 0.35f);
@@ -1539,6 +1910,13 @@ private:
         return fadeX * fadeY * 0.78f;
     }
 
+    // Center (x, y) and life phase (z) of floating letter i; outS = its half size
+    static Vec3 zzzLetter(float fxPhase, int i, float& outS) {
+        float ph = std::fmod(fxPhase * 0.42f + i * 0.5f, 1.0f);
+        outS = lerpf(0.060f, 0.115f, ph);
+        return {-0.34f - ph * 0.30f + 0.05f * std::sin(ph * TAU), 1.12f + ph * 0.46f, ph};
+    }
+
     float evalForegroundFx(float cx, float cy, const ShuPose& pose, Color3& outCol) const {
         float aa = invPxPerUnit_ * 1.4f;
 
@@ -1584,11 +1962,10 @@ private:
 
         if (pose.fxZzz > 0.05f) {
             for (int i = 0; i < 2; ++i) {
-                float ph = std::fmod(pose.fxPhase * 0.42f + i * 0.5f, 1.0f);
-                float zx = -0.34f - ph * 0.30f + 0.05f * std::sin(ph * TAU);
-                float zy = 1.12f + ph * 0.46f;
-                float s  = lerpf(0.060f, 0.115f, ph);
-                Vec2 zp{cx - zx, cy - zy};
+                float s;
+                Vec3 z = zzzLetter(pose.fxPhase, i, s);
+                float ph = z.z;
+                Vec2 zp{cx - z.x, cy - z.y};
                 float d1 = sdSeg2D(zp, {-s,  s}, { s,  s});
                 float d2 = sdSeg2D(zp, { s,  s}, {-s, -s});
                 float d3 = sdSeg2D(zp, {-s, -s}, { s, -s});
