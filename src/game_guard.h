@@ -253,7 +253,8 @@ private:
                wcscmp(cls, L"SoPY_Status") == 0 ||                         // Sogou Pinyin IME status bar
                wcscmp(cls, L"MSCTFIME UI") == 0 ||                         // Windows IME candidate UI
                wcscmp(cls, L"Microsoft.IME.UIManager.CandidateWindow.Host") == 0 || // Win10/11 MS Pinyin candidates
-               wcscmp(cls, L"CandidateWindow") == 0;                       // Generic CJK IME candidate popup
+               wcscmp(cls, L"CandidateWindow") == 0 ||                     // Generic CJK IME candidate popup
+               wcscmp(cls, L"ShuBeanSizeDlgClass") == 0;                   // Own custom size percentage input dialog
     }
 
     static bool isDesktopOrShellClass(const wchar_t* cls) {

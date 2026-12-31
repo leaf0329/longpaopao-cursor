@@ -257,8 +257,10 @@ public:
             sleepBaseValid_ = false;
         }
 
-        const float inkPx = std::max(1.25f, 1.55f * (pxPerUnit_ / 72.0f));
-        const float stickerPx = opts.stickerBorder ? std::max(2.0f, 2.75f * (pxPerUnit_ / 72.0f)) : 0.0f;
+        const float smallK = (std::min(W, H) < 140)
+            ? clampf(static_cast<float>(std::min(W, H)) / 156.0f, 0.35f, 1.0f) * 0.75f : 1.0f;
+        const float inkPx = std::max(1.25f * smallK, 1.55f * (pxPerUnit_ / 72.0f));
+        const float stickerPx = opts.stickerBorder ? std::max(2.0f * smallK, 2.75f * (pxPerUnit_ / 72.0f)) : 0.0f;
         const float outlinePadPx = inkPx + stickerPx + 2.0f;
         const float outlinePadWorld = outlinePadPx * invPxPerUnit_;
 

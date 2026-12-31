@@ -59,14 +59,27 @@ namespace {
 constexpr UINT WM_TRAYICON = WM_APP + 101;
 constexpr UINT TRAY_ID     = 1;
 
+constexpr int MIN_SIZE_PCT      = 40;
+constexpr int MAX_SIZE_PCT      = 250;
+constexpr int BASE_LOGICAL_SIZE = 204;
+
 enum MenuCmd : UINT {
-    CMD_SIZE_S       = 1001,
-    CMD_SIZE_M       = 1002,
-    CMD_SIZE_L       = 1003,
+    CMD_SIZE_75      = 1001,
+    CMD_SIZE_100     = 1002,
+    CMD_SIZE_125     = 1003,
+    CMD_SIZE_150     = 1004,
     CMD_BEAN_SHU     = 1005,
     CMD_BEAN_NIAN    = 1006,
+    CMD_SIZE_CUSTOM  = 1008,
     CMD_STICKER      = 1010,
     CMD_HIDE_CAPTURE = 1013,
+
+    // Custom size dialog control IDs
+    IDC_SIZE_EDIT    = 2001,
+    IDC_SIZE_APPLY   = 2002,
+    IDC_SIZE_HINT    = 2003,
+    IDC_SIZE_PROMPT  = 2004,
+    IDC_SIZE_UNIT    = 2005,
 
     // Fullscreen / game silence mode & process whitelist
     CMD_SILENCE_OFF   = 1070,
@@ -106,7 +119,7 @@ enum MenuCmd : UINT {
 
 struct AppConfig {
     int  beanId           = 0;     // 0=Shu (黍泡泡), 1=Nian (年泡泡)
-    int  sizePreset       = 1;     // 0=S(156), 1=M(204), 2=L(256)
+    int  sizePct          = 100;   // 40..250 (100% = 204 logical px)
     int  textOpacityPct   = 40;    // 100(off), 80, 60, 40, 25, 15
     int  fpsCap           = 60;    // 30, 60, 120
     int  speedMode        = 1;     // 0=Normal, 1=Turbo (time-based boost)
@@ -129,6 +142,12 @@ struct RawMouseAccum {
 struct AppState {
     HWND overlayHwnd = nullptr;
     HWND inputHwnd   = nullptr;
+    HWND sizeDlgHwnd = nullptr;
+    HWND sizeDlgEdit = nullptr;
+    HWND sizeDlgHint = nullptr;
+    HFONT sizeDlgFont = nullptr;
+    bool sizeDlgHintErr = false;
+    bool sizeDlgUpdating = false;
     HICON trayIcon   = nullptr;
     bool  trayIconOwned = false;
     NOTIFYICONDATAW nid{};
@@ -255,9 +274,37 @@ void saveFirstRunTipShown(const std::wstring& path) {
     WritePrivateProfileStringW(L"ShuBean", L"FirstRunTipShown", L"1", path.c_str());
 }
 
+bool parseIniIntStrict(const wchar_t* s, int& outVal) {
+    if (!s) return false;
+    while (*s == L' ' || *s == L'\t') ++s;
+    bool neg = false;
+    if (*s == L'-') { neg = true; ++s; }
+    else if (*s == L'+') { ++s; }
+    if (*s < L'0' || *s > L'9') return false;
+    long long v = 0;
+    while (*s >= L'0' && *s <= L'9') {
+        v = v * 10 + (*s - L'0');
+        if (v > 100000) v = 100000;
+        ++s;
+    }
+    while (*s == L' ' || *s == L'\t') ++s;
+    if (*s != L'\0') return false;
+    outVal = static_cast<int>(neg ? -v : v);
+    return true;
+}
+
 void loadConfig(AppConfig& cfg, const std::wstring& path) {
     cfg.beanId           = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"BeanId", 0, path.c_str()), 0, 1);
-    cfg.sizePreset       = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"SizePreset", 1, path.c_str()), 0, 2);
+    wchar_t pctBuf[32]{};
+    GetPrivateProfileStringW(L"ShuBean", L"SizePct", L"__MISSING__", pctBuf, static_cast<DWORD>(std::size(pctBuf)), path.c_str());
+    if (std::wcscmp(pctBuf, L"__MISSING__") != 0) {
+        int parsed = 100;
+        cfg.sizePct      = parseIniIntStrict(pctBuf, parsed) ? std::clamp(parsed, MIN_SIZE_PCT, MAX_SIZE_PCT) : 100;
+    } else {
+        // Seamless migration from legacy SizePreset (0=Small->75%, 1=Medium->100%, 2=Large->125%)
+        int legacy       = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"SizePreset", 1, path.c_str()), 0, 2);
+        cfg.sizePct      = (legacy == 0) ? 75 : ((legacy == 2) ? 125 : 100);
+    }
     cfg.textOpacityPct   = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"TextOpacityPct", 40, path.c_str()), 10, 100);
     int fps              = GetPrivateProfileIntW(L"ShuBean", L"FpsCap", 60, path.c_str());
     cfg.fpsCap           = (fps == 30 || fps == 120) ? fps : 60;
@@ -319,15 +366,16 @@ struct WBuf {
     }
 };
 
-void saveConfig(const AppConfig& cfg, const std::wstring& path) {
+bool saveConfig(const AppConfig& cfg, const std::wstring& path) {
+    bool ok = true;
     auto writeInt = [&](const wchar_t* key, int val) {
         wchar_t buf[32];
         WBuf wb(buf, std::size(buf));
         wb.appendInt(val);
-        WritePrivateProfileStringW(L"ShuBean", key, buf, path.c_str());
+        if (!WritePrivateProfileStringW(L"ShuBean", key, buf, path.c_str())) ok = false;
     };
     writeInt(L"BeanId", cfg.beanId);
-    writeInt(L"SizePreset", cfg.sizePreset);
+    writeInt(L"SizePct", cfg.sizePct);
     writeInt(L"TextOpacityPct", cfg.textOpacityPct);
     writeInt(L"FpsCap", cfg.fpsCap);
     writeInt(L"SpeedMode", cfg.speedMode);
@@ -336,12 +384,12 @@ void saveConfig(const AppConfig& cfg, const std::wstring& path) {
     writeInt(L"HideInCapture", cfg.hideInCapture ? 1 : 0);
     // Note: Whitelist and FirstRunTipShown are persisted only by their dedicated handlers so external edits to
     // preferences.ini are never silently overwritten when toggling FPS/size/bean!
+    return ok;
 }
 
-int presetLogicalSize(int preset) {
-    if (preset == 0) return 156;
-    if (preset == 2) return 256;
-    return 204;
+int logicalSizeFromPct(int sizePct) {
+    int clamped = std::clamp(sizePct, MIN_SIZE_PCT, MAX_SIZE_PCT);
+    return static_cast<int>(std::lround(BASE_LOGICAL_SIZE * (clamped / 100.0)));
 }
 
 float getDpiForPoint(int x, int y) {
@@ -512,6 +560,306 @@ void setDefaultTrayTip(NOTIFYICONDATAW& nid, int beanId) {
         : L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
 }
 
+bool parseSizePctText(const wchar_t* s, int& outPct) {
+    if (!s) return false;
+    while (*s == L' ' || *s == L'\t') ++s;
+    if (*s < L'0' || *s > L'9') return false;
+    int val = 0;
+    while (*s >= L'0' && *s <= L'9') {
+        val = val * 10 + (*s - L'0');
+        if (val > 9999) return false;
+        ++s;
+    }
+    while (*s == L' ' || *s == L'\t') ++s;
+    if (*s == L'%') {
+        ++s;
+        while (*s == L' ' || *s == L'\t') ++s;
+    }
+    if (*s != L'\0') return false;
+    if (val < MIN_SIZE_PCT || val > MAX_SIZE_PCT) return false;
+    outPct = val;
+    return true;
+}
+
+void setSizeDlgEditInt(AppState& app, int pct) {
+    if (!app.sizeDlgEdit || !IsWindow(app.sizeDlgEdit)) return;
+    wchar_t buf[16];
+    WBuf wb(buf, std::size(buf));
+    wb.appendInt(pct);
+    app.sizeDlgUpdating = true;
+    SetWindowTextW(app.sizeDlgEdit, buf);
+    app.sizeDlgUpdating = false;
+}
+
+void setSizeDlgHint(AppState& app, const wchar_t* text, bool isError) {
+    app.sizeDlgHintErr = isError;
+    if (app.sizeDlgHint && IsWindow(app.sizeDlgHint)) {
+        SetWindowTextW(app.sizeDlgHint, text);
+        InvalidateRect(app.sizeDlgHint, nullptr, TRUE);
+    }
+}
+
+void adjustWindowRectForDpiCompat(RECT* rc, DWORD style, DWORD exStyle, UINT dpiVal) {
+    using AdjustForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    static auto fn = []() -> AdjustForDpiFn {
+        HMODULE mod = GetModuleHandleW(L"user32.dll");
+        return mod ? reinterpret_cast<AdjustForDpiFn>(GetProcAddress(mod, "AdjustWindowRectExForDpi")) : nullptr;
+    }();
+    if (fn && fn(rc, style, FALSE, exStyle, dpiVal)) return;
+    AdjustWindowRectEx(rc, style, FALSE, exStyle);
+}
+
+HFONT createDialogFontForDpi(UINT dpiVal) {
+    return CreateFontW(-MulDiv(9, static_cast<int>(dpiVal), 72),
+                       0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+void layoutSizeDialogControls(HWND dlg, HFONT font, UINT dpiVal) {
+    float scale = static_cast<float>(dpiVal) / 96.0f;
+    auto S = [scale](int px) -> int {
+        return static_cast<int>(std::lround(px * scale));
+    };
+    struct CtrlLayout { int id; int x, y, w, h; };
+    const CtrlLayout items[] = {
+        {IDC_SIZE_PROMPT,  16,  14, 284, 20},
+        {IDC_SIZE_EDIT,    16,  40,  96, 26},
+        {IDC_SIZE_UNIT,   118,  44, 186, 20},
+        {IDC_SIZE_HINT,    16,  73, 284, 20},
+        {IDOK,             82, 100,  68, 26},
+        {IDC_SIZE_APPLY,  156, 100,  68, 26},
+        {IDCANCEL,        230, 100,  68, 26},
+    };
+    for (const auto& it : items) {
+        HWND c = GetDlgItem(dlg, it.id);
+        if (!c) continue;
+        if (font) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        MoveWindow(c, S(it.x), S(it.y), S(it.w), S(it.h), TRUE);
+    }
+    InvalidateRect(dlg, nullptr, TRUE);
+}
+
+bool applySizePctFromDialog(AppState& app, bool closeOnSuccess) {
+    if (!app.sizeDlgEdit || !IsWindow(app.sizeDlgEdit)) return false;
+    wchar_t buf[32]{};
+    GetWindowTextW(app.sizeDlgEdit, buf, static_cast<int>(std::size(buf)));
+    int pct = 0;
+    if (!parseSizePctText(buf, pct)) {
+        setSizeDlgHint(app, L"请输入40-250之间的整数", true);
+        MessageBeep(MB_ICONWARNING);
+        SetFocus(app.sizeDlgEdit);
+        SendMessageW(app.sizeDlgEdit, EM_SETSEL, 0, -1);
+        return false;
+    }
+    app.cfg.sizePct = pct;
+    bool saved = saveConfig(app.cfg, app.configPath);
+    if (!saved) {
+        setSizeDlgHint(app, L"已生效(配置写入失败，请检查目录权限)", true);
+        return true;
+    }
+    if (closeOnSuccess) {
+        if (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd)) {
+            DestroyWindow(app.sizeDlgHwnd);
+        }
+    } else {
+        wchar_t msgBuf[64];
+        WBuf mb(msgBuf, std::size(msgBuf));
+        mb.append(L"已应用：");
+        mb.appendInt(pct);
+        mb.append(L"%(实时生效)");
+        setSizeDlgHint(app, msgBuf, false);
+    }
+    return true;
+}
+
+LRESULT CALLBACK sizeDlgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (!g_app) return DefWindowProcW(hwnd, msg, wp, lp);
+    auto& app = *g_app;
+    switch (msg) {
+        case DM_GETDEFID:
+            return (DC_HASDEFID << 16) | IDOK;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) != WA_INACTIVE && app.sizeDlgEdit && IsWindow(app.sizeDlgEdit)) {
+                HWND focused = GetFocus();
+                if (!focused || (focused != hwnd && !IsChild(hwnd, focused))) {
+                    SetFocus(app.sizeDlgEdit);
+                }
+            }
+            return 0;
+        case WM_DPICHANGED: {
+            UINT newDpi = HIWORD(wp);
+            if (newDpi < 48 || newDpi > 480) newDpi = 96;
+            const RECT* suggested = reinterpret_cast<const RECT*>(lp);
+            if (suggested) {
+                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            HFONT newFont = createDialogFontForDpi(newDpi);
+            HFONT oldFont = app.sizeDlgFont;
+            if (newFont) app.sizeDlgFont = newFont;
+            layoutSizeDialogControls(hwnd, app.sizeDlgFont, newDpi);
+            if (newFont && oldFont) DeleteObject(oldFont);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            HWND ctrl = reinterpret_cast<HWND>(lp);
+            SetBkMode(hdc, TRANSPARENT);
+            if (ctrl == app.sizeDlgHint && app.sizeDlgHintErr) {
+                SetTextColor(hdc, RGB(196, 43, 28));
+            } else {
+                SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+            }
+            return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+        }
+        case WM_COMMAND: {
+            WORD id = LOWORD(wp);
+            WORD code = HIWORD(wp);
+            if (id == IDOK && (code == BN_CLICKED || code == 0)) {
+                applySizePctFromDialog(app, true);
+                return 0;
+            }
+            if (id == IDC_SIZE_APPLY && code == BN_CLICKED) {
+                applySizePctFromDialog(app, false);
+                return 0;
+            }
+            if (id == IDCANCEL && (code == BN_CLICKED || code == 0)) {
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDC_SIZE_EDIT && code == EN_CHANGE && !app.sizeDlgUpdating) {
+                setSizeDlgHint(app, L"支持40%-250%，按Enter确认/Esc取消", false);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_NCDESTROY:
+            if (app.sizeDlgHwnd == hwnd) {
+                app.sizeDlgHwnd = nullptr;
+                app.sizeDlgEdit = nullptr;
+                app.sizeDlgHint = nullptr;
+                app.sizeDlgHintErr = false;
+                app.sizeDlgUpdating = false;
+                if (app.sizeDlgFont) {
+                    DeleteObject(app.sizeDlgFont);
+                    app.sizeDlgFont = nullptr;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void showCustomSizeDialog(AppState& app) {
+    if (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd)) {
+        // Bring existing dialog forward without discarding pending text the user is typing!
+        ShowWindow(app.sizeDlgHwnd, SW_RESTORE);
+        SetForegroundWindow(app.sizeDlgHwnd);
+        if (app.sizeDlgEdit && IsWindow(app.sizeDlgEdit)) {
+            SetFocus(app.sizeDlgEdit);
+        }
+        return;
+    }
+
+    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    static bool s_classRegistered = false;
+    if (!s_classRegistered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = sizeDlgWndProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ShuBeanSizeDlgClass";
+        if (RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+            s_classRegistered = true;
+        }
+    }
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    float dlgDpi = getDpiForPoint(pt.x, pt.y);
+    UINT dpiVal = static_cast<UINT>(std::clamp<int>(static_cast<int>(std::lround(96.0f * dlgDpi)), 48, 480));
+    auto S = [dpiVal](int px) -> int {
+        return static_cast<int>(std::lround(px * (static_cast<float>(dpiVal) / 96.0f)));
+    };
+
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    RECT wr{0, 0, S(316), S(138)};
+    adjustWindowRectForDpiCompat(&wr, style, exStyle, dpiVal);
+    const int ww = wr.right - wr.left;
+    const int wh = wr.bottom - wr.top;
+
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    int wx = pt.x - ww / 2;
+    int wy = pt.y - wh / 2;
+    if (GetMonitorInfoW(mon, &mi)) {
+        const RECT& wa = mi.rcWork;
+        wx = (wa.left + wa.right - ww) / 2;
+        wy = (wa.top + wa.bottom - wh) / 2;
+        wx = std::clamp(wx, static_cast<int>(wa.left), std::max<int>(wa.left, wa.right - ww));
+        wy = std::clamp(wy, static_cast<int>(wa.top),  std::max<int>(wa.top,  wa.bottom - wh));
+    }
+
+    HFONT font = createDialogFontForDpi(dpiVal);
+
+    HWND dlg = CreateWindowExW(exStyle, L"ShuBeanSizeDlgClass", L"自定义龙泡泡尺寸",
+                               style, wx, wy, ww, wh, nullptr, nullptr, hInst, nullptr);
+    if (!dlg) {
+        if (font) DeleteObject(font);
+        return;
+    }
+
+    app.sizeDlgHwnd = dlg;
+    app.sizeDlgFont = font;
+    app.sizeDlgHintErr = false;
+
+    CreateWindowExW(0, L"STATIC", L"请输入尺寸百分比(40%-250%)：",
+                    WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_SIZE_PROMPT)), hInst, nullptr);
+    HWND hEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_SIZE_EDIT)), hInst, nullptr);
+    CreateWindowExW(0, L"STATIC", L"% (默认100%，推荐60%-180%)",
+                    WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_SIZE_UNIT)), hInst, nullptr);
+    HWND hHint = CreateWindowExW(0, L"STATIC", L"支持40%-250%，按Enter确认/Esc取消",
+                    WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_SIZE_HINT)), hInst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"确定",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDOK)), hInst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"应用",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDC_SIZE_APPLY)), hInst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"取消",
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0,
+                    dlg, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDCANCEL)), hInst, nullptr);
+
+    layoutSizeDialogControls(dlg, font, dpiVal);
+
+    app.sizeDlgEdit = hEdit;
+    app.sizeDlgHint = hHint;
+    if (hEdit) {
+        SendMessageW(hEdit, EM_SETLIMITTEXT, 16, 0);
+        setSizeDlgEditInt(app, app.cfg.sizePct);
+    }
+
+    SetForegroundWindow(dlg);
+    if (hEdit) {
+        SetFocus(hEdit);
+        SendMessageW(hEdit, EM_SETSEL, 0, -1);
+    }
+}
+
 void showTrayMenu(AppState& app) {
     if (app.menuOpen) return;
     app.menuOpen = true;
@@ -522,10 +870,24 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 0 ? MF_CHECKED : 0), CMD_BEAN_SHU,  L"黍泡泡(Shu Bean)");
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 1 ? MF_CHECKED : 0), CMD_BEAN_NIAN, L"年泡泡(Nian Bean)");
 
+    const bool isPresetSize = (app.cfg.sizePct == 75 || app.cfg.sizePct == 100 ||
+                               app.cfg.sizePct == 125 || app.cfg.sizePct == 150);
     HMENU hSize = CreatePopupMenu();
-    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePreset == 0 ? MF_CHECKED : 0), CMD_SIZE_S, L"小(Small)");
-    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePreset == 1 ? MF_CHECKED : 0), CMD_SIZE_M, L"中(Medium·默认)");
-    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePreset == 2 ? MF_CHECKED : 0), CMD_SIZE_L, L"大(Large)");
+    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct ==  75 ? MF_CHECKED : 0), CMD_SIZE_75,  L"75%(小)");
+    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct == 100 ? MF_CHECKED : 0), CMD_SIZE_100, L"100%(中·默认)");
+    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct == 125 ? MF_CHECKED : 0), CMD_SIZE_125, L"125%(大)");
+    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct == 150 ? MF_CHECKED : 0), CMD_SIZE_150, L"150%(特大)");
+    AppendMenuW(hSize, MF_SEPARATOR, 0, nullptr);
+    wchar_t customSizeItem[64];
+    WBuf csi(customSizeItem, std::size(customSizeItem));
+    if (!isPresetSize) {
+        csi.append(L"自定义百分比(当前");
+        csi.appendInt(app.cfg.sizePct);
+        csi.append(L"%)...");
+    } else {
+        csi.append(L"自定义百分比...");
+    }
+    AppendMenuW(hSize, MF_STRING | (!isPresetSize ? MF_CHECKED : 0), CMD_SIZE_CUSTOM, customSizeItem);
 
     HMENU hTextOp = CreatePopupMenu();
     AppendMenuW(hTextOp, MF_STRING | (app.cfg.textOpacityPct == 100 ? MF_CHECKED : 0), CMD_TEXT_PCT_100, L"关闭(100%不透明)");
@@ -577,11 +939,11 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_ZOOM,  app.cfg.beanId == 1 ? L"喷火冲刺(Zoomie)" : L"彩虹冲刺(Zoomie)");
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_SLEEP, L"慢慢犯困入睡(过渡演示)");
 
-    wchar_t sizeLabel[48];
+    wchar_t sizeLabel[64];
     WBuf sb(sizeLabel, std::size(sizeLabel));
     sb.append(L"龙泡泡尺寸(");
-    sb.append(app.cfg.sizePreset == 0 ? L"小" : (app.cfg.sizePreset == 2 ? L"大" : L"中"));
-    sb.append(L")");
+    sb.appendInt(app.cfg.sizePct);
+    sb.append(L"%)");
 
     wchar_t fpsLabel[48];
     WBuf fb(fpsLabel, std::size(fpsLabel));
@@ -707,9 +1069,22 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     break;
                 }
-                case CMD_SIZE_S: app.cfg.sizePreset = 0; changed = true; break;
-                case CMD_SIZE_M: app.cfg.sizePreset = 1; changed = true; break;
-                case CMD_SIZE_L: app.cfg.sizePreset = 2; changed = true; break;
+                case CMD_SIZE_75:
+                case CMD_SIZE_100:
+                case CMD_SIZE_125:
+                case CMD_SIZE_150: {
+                    int nextPct = (LOWORD(wp) == CMD_SIZE_75) ? 75
+                                : (LOWORD(wp) == CMD_SIZE_125) ? 125
+                                : (LOWORD(wp) == CMD_SIZE_150) ? 150 : 100;
+                    app.cfg.sizePct = nextPct;
+                    setSizeDlgEditInt(app, nextPct);
+                    setSizeDlgHint(app, L"支持40%-250%，按Enter确认/Esc取消", false);
+                    changed = true;
+                    break;
+                }
+                case CMD_SIZE_CUSTOM:
+                    showCustomSizeDialog(app);
+                    break;
 
                 case CMD_TEXT_PCT_100: app.cfg.textOpacityPct = 100; changed = true; break;
                 case CMD_TEXT_PCT_80:  app.cfg.textOpacityPct =  80; changed = true; break;
@@ -1178,6 +1553,9 @@ int main(int argc, char** argv) {
                 app.running = false;
                 break;
             }
+            if (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd) && IsDialogMessageW(app.sizeDlgHwnd, &msg)) {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1204,8 +1582,11 @@ int main(int argc, char** argv) {
             fpsFrames = 0;
             renderMsSum = 0.0;
             lastFpsReport = frameStart;
-            // Excludes QS_RAWINPUT/QS_MOUSEMOVE so gaming mice never spin the hidden loop, while tray/relaunch wakes in 0ms!
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_POSTMESSAGE | QS_SENDMESSAGE | QS_TIMER);
+            // Excludes QS_RAWINPUT/QS_MOUSEMOVE so gaming mice never spin the hidden loop, while tray/relaunch/dialog wakes in 0ms!
+            DWORD wakeMask = (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd))
+                ? (QS_KEY | QS_MOUSEBUTTON | QS_POSTMESSAGE | QS_SENDMESSAGE | QS_TIMER | QS_PAINT)
+                : (QS_POSTMESSAGE | QS_SENDMESSAGE | QS_TIMER);
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, wakeMask);
             continue;
         }
 
@@ -1258,8 +1639,8 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        int pixSize = static_cast<int>(std::lround(presetLogicalSize(app.cfg.sizePreset) * dpi));
-        pixSize = std::clamp(pixSize, 96, 360);
+        int pixSize = static_cast<int>(std::lround(logicalSizeFromPct(app.cfg.sizePct) * dpi));
+        pixSize = std::clamp(pixSize, 80, 520);
         if (!ensureSurface(app, pixSize, pixSize)) {
             ++app.ulwFailStreak;
             if (app.overlayShown) {
@@ -1411,11 +1792,14 @@ int main(int argc, char** argv) {
                     break; // Frame deadline timer fired cleanly
                 }
                 if (w == WAIT_OBJECT_0 + 1) {
-                    // Drain incoming tray/relaunch GUI messages immediately, then keep waiting until targetEnd!
+                    // Drain incoming tray/relaunch/dialog GUI messages immediately, then keep waiting until targetEnd!
                     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                         if (msg.message == WM_QUIT) {
                             app.running = false;
                             break;
+                        }
+                        if (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd) && IsDialogMessageW(app.sizeDlgHwnd, &msg)) {
+                            continue;
                         }
                         TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -1439,6 +1823,11 @@ int main(int argc, char** argv) {
 
     // Stop ShellWorker (also removes tray icon cleanly on single serialized owner) before destroying HWNDs/icon
     app.shell.reset();
+    if (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd)) DestroyWindow(app.sizeDlgHwnd);
+    if (app.sizeDlgFont) {
+        DeleteObject(app.sizeDlgFont);
+        app.sizeDlgFont = nullptr;
+    }
     if (app.trayIcon && app.trayIconOwned) DestroyIcon(app.trayIcon);
     if (app.overlayHwnd) DestroyWindow(app.overlayHwnd);
     if (app.inputHwnd) DestroyWindow(app.inputHwnd);
