@@ -878,6 +878,8 @@ private:
     float invStXZ_ = 1.0f;
     float scaleComp_ = 1.0f;
     float longAmt_ = 0.0f;
+    float waistCos_ = 1.0f;
+    float waistSin_ = 0.0f;
     float hornForkK_ = 0.068f;
     int   numSpikes_ = 3;
 
@@ -1066,6 +1068,18 @@ private:
         pMid_     = lerp3(p1Norm, p1Long, longAmt_);
         pRump_    = lerp3(p2Norm, p2Long, longAmt_);
         pTailTip_ = lerp3(p3Norm, p3Long, longAmt_);
+
+        // Rigid 2D spine-frame rotation (0 deg at rest -> ~71 deg upright in Long Bean) so waist sash & flank markings follow the torso!
+        if (longAmt_ > 1e-4f) {
+            float spZ = lerpf(0.40f, 0.12f, longAmt_);
+            float spY = lerpf(0.04f, 0.52f, longAmt_);
+            float waistRot = std::atan2(spY, spZ) - std::atan2(0.04f, 0.40f);
+            waistCos_ = std::cos(waistRot);
+            waistSin_ = std::sin(waistRot);
+        } else {
+            waistCos_ = 1.0f;
+            waistSin_ = 0.0f;
+        }
 
         // ---- Horns ----
         float hw = pose.hornWiggle;
@@ -1352,19 +1366,23 @@ private:
             }
         } else {
             const float L = longAmt_;
-            t[0][0] = {lerpf( 0.32f, -0.22f, L), lerpf(0.77f, 1.42f, L)};
-            t[0][1] = {lerpf(-0.07f, -0.25f, L), lerpf(0.78f, 1.08f, L)};
-            t[0][2] = {lerpf( 0.09f, -0.56f, L), lerpf(1.12f, 1.24f, L)};
-            t[1][0] = {lerpf( 0.08f, -0.24f, L), lerpf(0.78f, 1.12f, L)};
-            t[1][1] = {lerpf(-0.35f, -0.28f, L), lerpf(0.68f, 0.74f, L)};
-            t[1][2] = {lerpf(-0.17f, -0.60f, L), lerpf(1.15f, 0.92f, L)};
-            t[2][0] = {lerpf(-0.21f, -0.27f, L), lerpf(0.70f, 0.78f, L)};
-            t[2][1] = {lerpf(-0.62f, -0.32f, L), lerpf(0.54f, 0.42f, L)};
-            t[2][2] = {lerpf(-0.46f, -0.58f, L), lerpf(0.99f, 0.58f, L)};
+            // Circular-arc outward bulge during mid-transition prevents chord-lerped spikes from sinking into the back!
+            const float arc = std::sin(L * PI);
+            const float dzArc = -0.17f * arc;
+            const float dyArc =  0.17f * arc;
+            t[0][0] = {lerpf( 0.32f, -0.22f, L) + dzArc * 0.45f, lerpf(0.77f, 1.42f, L) + dyArc * 0.45f};
+            t[0][1] = {lerpf(-0.07f, -0.25f, L) + dzArc * 0.45f, lerpf(0.78f, 1.08f, L) + dyArc * 0.45f};
+            t[0][2] = {lerpf( 0.09f, -0.56f, L) + dzArc,         lerpf(1.12f, 1.24f, L) + dyArc};
+            t[1][0] = {lerpf( 0.08f, -0.24f, L) + dzArc * 0.45f, lerpf(0.78f, 1.12f, L) + dyArc * 0.45f};
+            t[1][1] = {lerpf(-0.35f, -0.28f, L) + dzArc * 0.45f, lerpf(0.68f, 0.74f, L) + dyArc * 0.45f};
+            t[1][2] = {lerpf(-0.17f, -0.60f, L) + dzArc,         lerpf(1.15f, 0.92f, L) + dyArc};
+            t[2][0] = {lerpf(-0.21f, -0.27f, L) + dzArc * 0.45f, lerpf(0.70f, 0.78f, L) + dyArc * 0.45f};
+            t[2][1] = {lerpf(-0.62f, -0.32f, L) + dzArc * 0.45f, lerpf(0.54f, 0.42f, L) + dyArc * 0.45f};
+            t[2][2] = {lerpf(-0.46f, -0.58f, L) + dzArc,         lerpf(0.99f, 0.58f, L) + dyArc};
             if (isNian) {
-                t[3][0] = {lerpf(-0.50f, -0.24f, L), lerpf(0.52f, 0.46f, L)};
-                t[3][1] = {lerpf(-0.78f, -0.44f, L), lerpf(0.40f, 0.24f, L)};
-                t[3][2] = {lerpf(-0.68f, -0.54f, L), lerpf(0.76f, 0.34f, L)};
+                t[3][0] = {lerpf(-0.50f, -0.24f, L) + dzArc * 0.40f, lerpf(0.52f, 0.46f, L) + dyArc * 0.40f};
+                t[3][1] = {lerpf(-0.78f, -0.44f, L) + dzArc * 0.40f, lerpf(0.40f, 0.24f, L) + dyArc * 0.40f};
+                t[3][2] = {lerpf(-0.68f, -0.54f, L) + dzArc * 0.85f, lerpf(0.76f, 0.34f, L) + dyArc * 0.85f};
             }
         }
     }
@@ -2031,17 +2049,21 @@ private:
             }
         }
 
-        // 2. SYMMETRICAL FLANK MARKINGS
+        // 2. SYMMETRICAL FLANK MARKINGS (aligned with rotating 3D spine frame during Long Bean!)
         if (isNian) {
-            // Nian Bean: continuous wrap-around forward-leaning cinnabar-red sash + crisp white 回纹 on flanks (Ref 171528/171550)!
-            if (q.y > 0.07f && q.z < 0.08f) {
-                float centerZ = lerpf(-0.33f, -0.04f, longAmt_);
-                float centerY = lerpf( 0.41f,  0.56f, longAmt_);
-                // MINUS sign tilts top forward toward mid-back, sweeping back down toward hind legs!
-                float u = (q.z - centerZ) - (q.y - centerY) * lerpf(0.20f, 0.0f, longAmt_);
-                float v = (q.y - centerY);
+            // Nian Bean: continuous 360-deg wrap-around cinnabar-red sash + crisp white 回纹 on flanks (Ref 171528/171550)!
+            float centerZ = lerpf(-0.33f, 0.03f, longAmt_);
+            float centerY = lerpf( 0.41f, 0.62f, longAmt_);
+            float dz = q.z - centerZ;
+            float dy = q.y - centerY;
+            float uLocal =  dz * waistCos_ + dy * waistSin_;
+            float vLocal = -dz * waistSin_ + dy * waistCos_;
+            if (q.y > 0.07f && uLocal < 0.36f) {
+                // MINUS sign tilts top forward toward mid-back in rest pose, seamlessly aligning upright in Long Bean!
+                float u = uLocal - vLocal * lerpf(0.20f, 0.0f, longAmt_);
+                float v = vLocal;
                 const float sashHalfW = 0.145f;
-                const float sashHalfH = lerpf(0.95f, 0.24f, longAmt_);
+                const float sashHalfH = 0.95f;
                 if (std::fabs(u) < sashHalfW + 0.03f && std::fabs(v) < sashHalfH + 0.03f) {
                     float aa = std::max(0.008f, aaWorld * 1.40f);
                     float dSash = std::max(std::fabs(u) - sashHalfW, std::fabs(v) - sashHalfH);
@@ -2068,11 +2090,13 @@ private:
                 }
             }
         } else if (std::fabs(nLocal.x) > 0.34f) {
-            // Shu Bean: symmetrical 5-square grey rice-paddy checkerboard "X"
-            float centerZ = lerpf(-0.18f, -0.02f, longAmt_);
-            float centerY = lerpf( 0.44f,  0.62f, longAmt_);
-            float u = (q.z - centerZ);
-            float v = (q.y - centerY);
+            // Shu Bean: symmetrical 5-square grey rice-paddy checkerboard "X" (rotates with upright Long Bean waist!)
+            float centerZ = lerpf(-0.18f, 0.04f, longAmt_);
+            float centerY = lerpf( 0.44f, 0.66f, longAmt_);
+            float dz = q.z - centerZ;
+            float dy = q.y - centerY;
+            float u =  dz * waistCos_ + dy * waistSin_;
+            float v = -dz * waistSin_ + dy * waistCos_;
             const float cell = 0.128f;
             const float halfGrid = cell * 1.5f;
 
