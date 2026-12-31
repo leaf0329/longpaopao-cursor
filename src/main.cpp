@@ -514,6 +514,55 @@ shu::WorkBounds getWorkBoundsForPoint(int x, int y, int pixSize) {
     return wb;
 }
 
+// Outer-screen-edge visibility bounds for Follow mode:
+// - Uses rcMonitor (allows following naturally down to the taskbar & top tab bar)
+// - Unconstrained across shared multi-monitor seams (zero resistance when crossing displays)
+// - Edge margin m <= 0.58 * stopRadius guarantees hypot(m, m) <= 0.82 * stopRadius < stopRadius
+//   at every screen edge & corner, mathematically eliminating edge-bounce/teleport loops!
+shu::WorkBounds getFollowBoundsForPoint(int posX, int posY, int curX, int curY,
+                                        int pixSize, float followDistLogical, float dpi) {
+    shu::WorkBounds fb;
+    POINT posPt{posX, posY};
+    POINT curPt{curX, curY};
+    HMONITOR posMon = MonitorFromPoint(posPt, MONITOR_DEFAULTTONEAREST);
+    HMONITOR curMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTONEAREST);
+    bool offAllMonitors = (MonitorFromPoint(posPt, MONITOR_DEFAULTTONULL) == nullptr);
+    if (posMon != curMon && !offAllMonitors) {
+        return fb; // Crossing between monitors -> leave completely unconstrained
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(posMon, &mi)) {
+        return fb;
+    }
+    const RECT& rc = mi.rcMonitor;
+    const float safeDpi = std::max(dpi, 0.5f);
+    const float stopR = shu::clampf(followDistLogical, 30.0f, 400.0f) * safeDpi;
+    const float m = std::min(static_cast<float>(pixSize) * 0.24f, stopR * 0.58f);
+
+    const int probeY = std::clamp(posY, static_cast<int>(rc.top), static_cast<int>(rc.bottom - 1));
+    const int probeX = std::clamp(posX, static_cast<int>(rc.left), static_cast<int>(rc.right - 1));
+    bool hasLeftMon   = (MonitorFromPoint(POINT{rc.left - 2, probeY}, MONITOR_DEFAULTTONULL) != nullptr);
+    bool hasRightMon  = (MonitorFromPoint(POINT{rc.right + 1, probeY}, MONITOR_DEFAULTTONULL) != nullptr);
+    bool hasTopMon    = (MonitorFromPoint(POINT{probeX, rc.top - 2}, MONITOR_DEFAULTTONULL) != nullptr);
+    bool hasBottomMon = (MonitorFromPoint(POINT{probeX, rc.bottom + 1}, MONITOR_DEFAULTTONULL) != nullptr);
+
+    fb.minX = hasLeftMon   ? -1e7f : (static_cast<float>(rc.left) + m);
+    fb.maxX = hasRightMon  ?  1e7f : (static_cast<float>(rc.right) - m);
+    fb.minY = hasTopMon    ? -1e7f : (static_cast<float>(rc.top) + m);
+    fb.maxY = hasBottomMon ?  1e7f : (static_cast<float>(rc.bottom) - m);
+    if (fb.minX > fb.maxX) {
+        float mid = 0.5f * (static_cast<float>(rc.left) + static_cast<float>(rc.right));
+        fb.minX = fb.maxX = mid;
+    }
+    if (fb.minY > fb.maxY) {
+        float mid = 0.5f * (static_cast<float>(rc.top) + static_cast<float>(rc.bottom));
+        fb.minY = fb.maxY = mid;
+    }
+    fb.valid = true;
+    return fb;
+}
+
 int computePixSize(const AppConfig& cfg, float dpi) {
     return std::clamp(static_cast<int>(std::lround(logicalSizeFromPct(cfg.sizePct) * dpi)), 80, 520);
 }
@@ -1834,11 +1883,13 @@ int main(int argc, char** argv) {
                                                    computePixSize(app.cfg, dpi));
         app.controller.onBehaviorModeChanged(static_cast<shu::BehaviorMode>(app.cfg.behaviorMode), wb);
     } else {
-        // Clamp initial Follow spawn strictly inside cursor monitor's work area (prevents off-screen start on left edge!)
-        shu::WorkBounds wb = getWorkBoundsForPoint(lastValidCur.x, lastValidCur.y, computePixSize(app.cfg, dpi));
-        if (wb.valid) {
-            app.controller.setPosition(shu::clampf(app.controller.posX, wb.minX, wb.maxX),
-                                       shu::clampf(app.controller.posY, wb.minY, wb.maxY));
+        // Clamp initial Follow spawn strictly inside cursor monitor's Follow bounds (prevents off-screen start on left edge!)
+        shu::WorkBounds fb = getFollowBoundsForPoint(
+            lastValidCur.x, lastValidCur.y, lastValidCur.x, lastValidCur.y,
+            computePixSize(app.cfg, dpi), static_cast<float>(app.cfg.followDistPx), dpi);
+        if (fb.valid) {
+            app.controller.setPosition(shu::clampf(app.controller.posX, fb.minX, fb.maxX),
+                                       shu::clampf(app.controller.posY, fb.minY, fb.maxY));
         }
     }
     app.dpiDirty = false;
@@ -1993,9 +2044,14 @@ int main(int argc, char** argv) {
         const float activeFollowDist = app.placePickActive
             ? 36.0f
             : static_cast<float>(app.cfg.followDistPx);
+        const shu::WorkBounds activeBounds = (activeBehavior == shu::BehaviorMode::Follow)
+            ? getFollowBoundsForPoint(static_cast<int>(std::floor(app.controller.posX)),
+                                      static_cast<int>(std::floor(app.controller.posY)),
+                                      cur.x, cur.y, pixSize, activeFollowDist, dpi)
+            : workBounds;
         app.controller.update(dt, in, dpi,
                               app.cfg.speedMode == 1 ? shu::SpeedMode::Turbo : shu::SpeedMode::Normal,
-                              activeBean, activeBehavior, activeFollowDist, workBounds);
+                              activeBean, activeBehavior, activeFollowDist, activeBounds);
 
         // Fast, non-blocking cursor probe directly on GUI thread (zero Explorer IPC!)
         shu::CursorState curState = app.cursorGuard.probeCursor();
