@@ -547,19 +547,20 @@ public:
         const float chiliCy = 0.032f;
 
         // Fast zero-CPU exit for unchanged Idle/Drowsy frames when caller owns a persistent DIB (surfaceGen != 0)!
+        const uint8_t masterAByte = toByte(masterA);
         const bool staticOutput = (!hasFgFx && !hasRainbow && !hasNianChili && !opts.bgClearOpaque);
         if (reuseBody && staticOutput && opts.surfaceGen != 0 && compValid_ &&
             compSurfGen_ == opts.surfaceGen && compOutPtr_ == outPixels &&
-            std::fabs(masterA - compAlpha_) < 0.002f &&
+            masterAByte == compAlphaByte_ &&
             std::fabs(pose.bounceY - compBounceY_) < 0.002f &&
             std::fabs(pose.longBean - compLongBean_) < 0.002f &&
             opts.groundShadow == compShadow_ && outRGBA == compRGBA_) {
             return false;
         }
 
-        // Fast Sleep Zzz dirty-rect path (only when fully opaque persistent DIB is reused -> exact masterAlpha semantics!)
+        // Fast Sleep Zzz dirty-rect path (premul-safe across all masterAlpha > 0, within <=1 byte of full float composite)
         const bool canUseSleepBase = zzzOnly && !hasRainbow && !opts.bgClearOpaque && !outRGBA &&
-                                     opts.surfaceGen != 0 && toByte(masterA) == 255;
+                                     opts.surfaceGen != 0 && masterAByte > 0;
         struct PixRect { int x0, y0, x1, y1; bool valid; };
         auto computeZzzRects = [&](PixRect (&rects)[2]) {
             for (int i = 0; i < 2; ++i) {
@@ -594,11 +595,12 @@ public:
                         const uint8_t* src = sleepBaseBuf_.data() + (py * W + px) * 4;
                         float inv255 = 1.0f / 255.0f;
                         float bB = src[0] * inv255, bG = src[1] * inv255, bR = src[2] * inv255, bA = src[3] * inv255;
+                        float fxScaledA = fxA * masterA;
                         float oneMinus = 1.0f - fxA;
-                        float oB = fxC.b * fxA + bB * oneMinus;
-                        float oG = fxC.g * fxA + bG * oneMinus;
-                        float oR = fxC.r * fxA + bR * oneMinus;
-                        float oA = fxA + bA * oneMinus;
+                        float oB = fxC.b * fxScaledA + bB * oneMinus;
+                        float oG = fxC.g * fxScaledA + bG * oneMinus;
+                        float oR = fxC.r * fxScaledA + bR * oneMinus;
+                        float oA = fxScaledA + bA * oneMinus;
                         uint8_t* dst = outPixels + (py * W + px) * 4;
                         uint8_t aByte = toByte(oA);
                         dst[0] = std::min(aByte, toByte(oB));
@@ -613,6 +615,7 @@ public:
         if (reuseBody && canUseSleepBase && sleepBaseValid_ &&
             sleepSurfGen_ == opts.surfaceGen && sleepOutPtr_ == outPixels &&
             static_cast<int>(sleepBaseBuf_.size()) == W * H * 4 &&
+            masterAByte == sleepAlphaByte_ &&
             std::fabs(pose.bounceY - sleepBounceY_) < 0.002f &&
             std::fabs(pose.longBean - sleepLongBean_) < 0.002f &&
             opts.groundShadow == sleepShadow_ &&
@@ -789,6 +792,7 @@ public:
             sleepBaseValid_ = true;
             sleepSurfGen_   = opts.surfaceGen;
             sleepOutPtr_    = outPixels;
+            sleepAlphaByte_ = masterAByte;
             sleepBounceY_   = pose.bounceY;
             sleepLongBean_  = pose.longBean;
             sleepShadow_    = opts.groundShadow;
@@ -800,7 +804,7 @@ public:
             compValid_      = true;
             compSurfGen_    = opts.surfaceGen;
             compOutPtr_     = outPixels;
-            compAlpha_      = masterA;
+            compAlphaByte_  = masterAByte;
             compBounceY_    = pose.bounceY;
             compLongBean_   = pose.longBean;
             compShadow_     = opts.groundShadow;
@@ -939,7 +943,7 @@ private:
     bool       compValid_    = false;
     uint64_t   compSurfGen_  = 0;
     uint8_t*   compOutPtr_   = nullptr;
-    float      compAlpha_    = -1.0f;
+    uint8_t    compAlphaByte_ = 0;
     float      compBounceY_  = 0.0f;
     float      compLongBean_ = 0.0f;
     bool       compShadow_   = false;
@@ -949,6 +953,7 @@ private:
     bool       sleepBaseValid_ = false;
     uint64_t   sleepSurfGen_   = 0;
     uint8_t*   sleepOutPtr_    = nullptr;
+    uint8_t    sleepAlphaByte_ = 0;
     float      sleepBounceY_   = 0.0f;
     float      sleepLongBean_  = 0.0f;
     bool       sleepShadow_    = false;
