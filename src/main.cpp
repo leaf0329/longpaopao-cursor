@@ -59,6 +59,12 @@ namespace {
 constexpr UINT WM_TRAYICON = WM_APP + 101;
 constexpr UINT TRAY_ID     = 1;
 
+// Keep QS_MOUSEMOVE (via QS_MOUSE) in both waits. On Win11 build 26300,
+// waiting for buttons alone can make Windows ghost a responsive overlay
+// after ~5 s without input (#3). Leave QS_RAWINPUT out to avoid waking
+// on every report from high-polling mice.
+constexpr DWORD GUI_WAKE_MASK = QS_POSTMESSAGE | QS_SENDMESSAGE | QS_KEY | QS_MOUSE | QS_TIMER;
+
 constexpr int MIN_SIZE_PCT      = 40;
 constexpr int MAX_SIZE_PCT      = 250;
 constexpr int BASE_LOGICAL_SIZE = 204;
@@ -1980,10 +1986,8 @@ int main(int argc, char** argv) {
             fpsFrames = 0;
             renderMsSum = 0.0;
             lastFpsReport = frameStart;
-            // Excludes QS_RAWINPUT/QS_MOUSEMOVE so gaming mice never spin the hidden loop, while tray/relaunch/dialog wakes in 0ms!
-            DWORD wakeMask = (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd))
-                ? (QS_KEY | QS_MOUSEBUTTON | QS_POSTMESSAGE | QS_SENDMESSAGE | QS_TIMER | QS_PAINT)
-                : (QS_POSTMESSAGE | QS_SENDMESSAGE | QS_TIMER);
+            DWORD wakeMask = GUI_WAKE_MASK;
+            if (app.sizeDlgHwnd && IsWindow(app.sizeDlgHwnd)) wakeMask |= QS_PAINT;
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, wakeMask);
             continue;
         }
@@ -2254,8 +2258,7 @@ int main(int argc, char** argv) {
                     frameTimer = nullptr;
                     continue;
                 }
-                DWORD w = MsgWaitForMultipleObjects(1, &frameTimer, FALSE, 50,
-                                                    QS_POSTMESSAGE | QS_SENDMESSAGE | QS_KEY | QS_MOUSEBUTTON | QS_TIMER);
+                DWORD w = MsgWaitForMultipleObjects(1, &frameTimer, FALSE, 50, GUI_WAKE_MASK);
                 if (w == WAIT_OBJECT_0) {
                     break; // Frame deadline timer fired cleanly
                 }
