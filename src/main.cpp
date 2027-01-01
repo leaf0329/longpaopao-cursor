@@ -64,6 +64,7 @@ constexpr int MAX_SIZE_PCT      = 250;
 constexpr int BASE_LOGICAL_SIZE = 204;
 
 enum MenuCmd : UINT {
+    CMD_SIZE_50      = 1000,
     CMD_SIZE_75      = 1001,
     CMD_SIZE_100     = 1002,
     CMD_SIZE_125     = 1003,
@@ -1091,9 +1092,10 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hDist, MF_STRING | (app.cfg.followDistPx == 240 ? MF_CHECKED : 0), CMD_DIST_240, L"远离(240px·自动避让光标)");
     AppendMenuW(hDist, MF_STRING | (app.cfg.followDistPx == 340 ? MF_CHECKED : 0), CMD_DIST_340, L"超远(340px·自动避让光标)");
 
-    const bool isPresetSize = (app.cfg.sizePct == 75 || app.cfg.sizePct == 100 ||
-                               app.cfg.sizePct == 125 || app.cfg.sizePct == 150);
+    const bool isPresetSize = (app.cfg.sizePct == 50 || app.cfg.sizePct == 75 ||
+                               app.cfg.sizePct == 100 || app.cfg.sizePct == 125 || app.cfg.sizePct == 150);
     HMENU hSize = CreatePopupMenu();
+    AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct ==  50 ? MF_CHECKED : 0), CMD_SIZE_50,  L"50%(迷你)");
     AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct ==  75 ? MF_CHECKED : 0), CMD_SIZE_75,  L"75%(小)");
     AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct == 100 ? MF_CHECKED : 0), CMD_SIZE_100, L"100%(中·默认)");
     AppendMenuW(hSize, MF_STRING | (app.cfg.sizePct == 125 ? MF_CHECKED : 0), CMD_SIZE_125, L"125%(大)");
@@ -1431,11 +1433,13 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case CMD_NORM_OP_25:  app.cfg.normalOpacityPct =  25; changed = true; break;
                 case CMD_NORM_OP_15:  app.cfg.normalOpacityPct =  15; changed = true; break;
 
+                case CMD_SIZE_50:
                 case CMD_SIZE_75:
                 case CMD_SIZE_100:
                 case CMD_SIZE_125:
                 case CMD_SIZE_150: {
-                    int nextPct = (LOWORD(wp) == CMD_SIZE_75) ? 75
+                    int nextPct = (LOWORD(wp) == CMD_SIZE_50) ? 50
+                                : (LOWORD(wp) == CMD_SIZE_75) ? 75
                                 : (LOWORD(wp) == CMD_SIZE_125) ? 125
                                 : (LOWORD(wp) == CMD_SIZE_150) ? 150 : 100;
                     app.cfg.sizePct = nextPct;
