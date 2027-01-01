@@ -7,6 +7,7 @@ namespace shu {
 enum class BeanId : int {
     Shu  = 0, // 黍泡泡 (Shu Bean)
     Nian = 1, // 年泡泡 (Nian Bean)
+    Dusk = 2, // 夕泡泡 (Dusk Bean)
 };
 
 enum class FaceExpr : int {

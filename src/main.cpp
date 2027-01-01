@@ -70,6 +70,7 @@ enum MenuCmd : UINT {
     CMD_SIZE_150     = 1004,
     CMD_BEAN_SHU     = 1005,
     CMD_BEAN_NIAN    = 1006,
+    CMD_BEAN_DUSK    = 1007,
     CMD_SIZE_CUSTOM  = 1008,
     CMD_STICKER      = 1010,
     CMD_HIDE_CAPTURE = 1013,
@@ -145,7 +146,7 @@ enum MenuCmd : UINT {
 };
 
 struct AppConfig {
-    int  beanId           = 0;     // 0=Shu (黍泡泡), 1=Nian (年泡泡)
+    int  beanId           = 0;     // 0=Shu(黍泡泡), 1=Nian(年泡泡), 2=Dusk(夕泡泡)
     int  sizePct          = 100;   // 40..250 (100% = 204 logical px)
     int  behaviorMode     = 0;     // 0=Follow, 1=FreeRoam, 2=Stationary
     int  followDistPx     = 56;    // 30..400 logical px (default 56)
@@ -339,8 +340,28 @@ bool parseIniIntStrict(const wchar_t* s, int& outVal) {
     return true;
 }
 
+const wchar_t* beanNameCn(int beanId) {
+    if (beanId == 1) return L"年泡泡";
+    if (beanId == 2) return L"夕泡泡";
+    return L"黍泡泡";
+}
+
+const wchar_t* beanZoomieLabel(int beanId) {
+    if (beanId == 1) return L"喷火冲刺(Zoomie)";
+    if (beanId == 2) return L"泼墨冲刺(Zoomie)";
+    return L"彩虹冲刺(Zoomie)";
+}
+
+#ifndef SHUBEAN_DESKTOP_ONLY
+const char* beanNameEn(shu::BeanId bean) {
+    if (bean == shu::BeanId::Nian) return "Nian";
+    if (bean == shu::BeanId::Dusk) return "Dusk";
+    return "Shu";
+}
+#endif
+
 void loadConfig(AppConfig& cfg, const std::wstring& path) {
-    cfg.beanId           = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"BeanId", 0, path.c_str()), 0, 1);
+    cfg.beanId           = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"BeanId", 0, path.c_str()), 0, 2);
     wchar_t pctBuf[32]{};
     GetPrivateProfileStringW(L"ShuBean", L"SizePct", L"__MISSING__", pctBuf, static_cast<DWORD>(std::size(pctBuf)), path.c_str());
     if (std::wcscmp(pctBuf, L"__MISSING__") != 0) {
@@ -712,9 +733,9 @@ void configureOverlayDwm(HWND hwnd) {
 
 void setDefaultTrayTip(NOTIFYICONDATAW& nid, int beanId) {
     WBuf tipInit(nid.szTip, std::size(nid.szTip));
-    tipInit.append(beanId == 1
-        ? L"龙泡泡桌面指针 (年泡泡 · 双击暂停 / 右键菜单)"
-        : L"龙泡泡桌面指针 (黍泡泡 · 双击暂停 / 右键菜单)");
+    tipInit.append(L"龙泡泡桌面指针(");
+    tipInit.append(beanNameCn(beanId));
+    tipInit.append(L"·双击暂停/右键菜单)");
 }
 
 bool parseSizePctText(const wchar_t* s, int& outPct) {
@@ -1049,6 +1070,7 @@ void showTrayMenu(AppState& app) {
     HMENU hBean = CreatePopupMenu();
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 0 ? MF_CHECKED : 0), CMD_BEAN_SHU,  L"黍泡泡(Shu Bean)");
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 1 ? MF_CHECKED : 0), CMD_BEAN_NIAN, L"年泡泡(Nian Bean)");
+    AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 2 ? MF_CHECKED : 0), CMD_BEAN_DUSK, L"夕泡泡(Dusk Bean)");
 
     HMENU hMode = CreatePopupMenu();
     AppendMenuW(hMode, MF_STRING | (app.cfg.behaviorMode == 0 ? MF_CHECKED : 0), CMD_MODE_FOLLOW, L"跟随鼠标(默认)");
@@ -1144,7 +1166,7 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_LONG,  L"经典拉长豆(Long Bean)");
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_NOD,   L"点头嗯。");
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_SHOCK, L"惊吓炸毛(O O)");
-    AppendMenuW(hDemo, MF_STRING, CMD_DEMO_ZOOM,  app.cfg.beanId == 1 ? L"喷火冲刺(Zoomie)" : L"彩虹冲刺(Zoomie)");
+    AppendMenuW(hDemo, MF_STRING, CMD_DEMO_ZOOM,  beanZoomieLabel(app.cfg.beanId));
     AppendMenuW(hDemo, MF_STRING, CMD_DEMO_SLEEP, L"慢慢犯困入睡(过渡演示)");
 
     wchar_t modeLabel[64];
@@ -1197,7 +1219,13 @@ void showTrayMenu(AppState& app) {
         opBuf.append(L"%)");
     }
 
-    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hBean),    app.cfg.beanId == 1 ? L"龙泡泡形象(年泡泡)" : L"龙泡泡形象(黍泡泡)");
+    wchar_t beanLabel[64];
+    WBuf bnb(beanLabel, std::size(beanLabel));
+    bnb.append(L"龙泡泡形象(");
+    bnb.append(beanNameCn(app.cfg.beanId));
+    bnb.append(L")");
+
+    AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hBean),    beanLabel);
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hMode),    modeLabel);
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hDist),    distLabel);
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSize),    sizeLabel);
@@ -1302,8 +1330,9 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool changed = false;
             switch (LOWORD(wp)) {
                 case CMD_BEAN_SHU:
-                case CMD_BEAN_NIAN: {
-                    int nextId = (LOWORD(wp) == CMD_BEAN_NIAN) ? 1 : 0;
+                case CMD_BEAN_NIAN:
+                case CMD_BEAN_DUSK: {
+                    int nextId = (LOWORD(wp) == CMD_BEAN_NIAN) ? 1 : ((LOWORD(wp) == CMD_BEAN_DUSK) ? 2 : 0);
                     if (app.cfg.beanId != nextId) {
                         app.cfg.beanId = nextId;
                         changed = true;
@@ -1659,7 +1688,7 @@ int runBenchmark(shu::BeanId bean) {
             ramMb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
         }
         std::printf("Benchmark [%s] (%dx%d, %d frames): avg=%.2f ms/frame (%.1f FPS max), worst=%.2f ms, WorkingSet=%.2f MB, VRAM=0 MiB\n",
-                    bean == shu::BeanId::Nian ? "Nian" : "Shu", S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs, ramMb);
+                    beanNameEn(bean), S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs, ramMb);
     };
 
     benchSize(204);
@@ -1694,7 +1723,7 @@ int runBenchmark(shu::BeanId bean) {
             if (dt > worstMs) worstMs = dt;
         }
         std::printf("Benchmark Sleep [%s] (%dx%d, %d frames, dirtyRectZzz): avg=%.3f ms/frame (%.1f FPS max), worst=%.2f ms\n",
-                    bean == shu::BeanId::Nian ? "Nian" : "Shu", S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs);
+                    beanNameEn(bean), S, S, N, sumMs / N, 1000.0 / (sumMs / N), worstMs);
     }
 
     // Idle mode benchmark at 150% DPI (306x306) with body reuse + unchanged-frame output skip!
@@ -1728,7 +1757,7 @@ int runBenchmark(shu::BeanId bean) {
             if (dt > worstMs) worstMs = dt;
         }
         std::printf("Benchmark Idle [%s] (%dx%d, %d frames, cache+skip): avg=%.3f ms/frame (skipped=%d/%d), worst=%.2f ms\n",
-                    bean == shu::BeanId::Nian ? "Nian" : "Shu", S, S, N, sumMs / N, skipped, N, worstMs);
+                    beanNameEn(bean), S, S, N, sumMs / N, skipped, N, worstMs);
     }
     return 0;
 }
@@ -1744,6 +1773,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--nian") == 0) {
             cliBean = shu::BeanId::Nian;
+        } else if (std::strcmp(argv[i], "--dusk") == 0) {
+            cliBean = shu::BeanId::Dusk;
         } else if (std::strcmp(argv[i], "--preview-sheet") == 0 && i + 1 < argc) {
             previewOut = argv[++i];
         } else if (std::strcmp(argv[i], "--benchmark") == 0) {
@@ -2195,7 +2226,9 @@ int main(int argc, char** argv) {
             double realFps = fpsFrames * 1000.0 / elapsedFpsMs;
             double avgRender = renderMsSum / fpsFrames;
             WBuf tb(app.nid.szTip, std::size(app.nid.szTip));
-            tb.append(activeBean == shu::BeanId::Nian ? L"龙泡泡 (年泡泡) · " : L"龙泡泡 (黍泡泡) · ");
+            tb.append(L"龙泡泡(");
+            tb.append(beanNameCn(static_cast<int>(activeBean)));
+            tb.append(L")·");
             tb.appendInt(static_cast<long long>(std::llround(realFps)));
             tb.append(L" FPS · ");
             tb.appendFixed1(avgRender);
