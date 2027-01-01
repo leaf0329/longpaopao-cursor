@@ -39,7 +39,9 @@
 #include "shu_controller.h"
 #include "game_guard.h"
 #include "shell_worker.h"
-#ifndef SHUBEAN_DESKTOP_ONLY
+#ifdef SHUBEAN_DESKTOP_ONLY
+#include "startup.h"
+#else
 #include "png_writer.h"
 #endif
 
@@ -74,6 +76,7 @@ enum MenuCmd : UINT {
     CMD_SIZE_CUSTOM  = 1008,
     CMD_STICKER      = 1010,
     CMD_HIDE_CAPTURE = 1013,
+    CMD_STARTUP      = 1014,
 
     // Custom size dialog control IDs
     IDC_SIZE_EDIT    = 2001,
@@ -1238,6 +1241,11 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING | (app.cfg.stickerBorder ? MF_CHECKED : 0), CMD_STICKER,      L"贴纸白边");
     AppendMenuW(hMenu, MF_STRING | (app.cfg.hideInCapture ? MF_CHECKED : 0), CMD_HIDE_CAPTURE, L"截图/录屏时隐身");
+#ifdef SHUBEAN_DESKTOP_ONLY
+    const auto startup = shu::startup::query();
+    AppendMenuW(hMenu, MF_STRING | (startup.enabled ? MF_CHECKED : 0), CMD_STARTUP,
+                startup.error ? L"开机自启（不可用）" : L"开机自启（当前用户）");
+#endif
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"作者：Bilibili@Enys型量产机器人10021号");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -1521,6 +1529,11 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     applyCaptureAffinity(app);
                     changed = true;
                     break;
+#ifdef SHUBEAN_DESKTOP_ONLY
+                case CMD_STARTUP:
+                    shu::startup::toggle(hwnd);
+                    break;
+#endif
 
                 case CMD_DEMO_HAPPY: app.controller.triggerDemo(shu::ClipId::HappyHop, 2.8f); break;
                 case CMD_DEMO_LONG:  app.controller.triggerDemo(shu::ClipId::LongStretch, 3.0f); break;
@@ -1783,9 +1796,6 @@ int main(int argc, char** argv) {
     }
     if (!previewOut.empty()) return runPreviewSheet(previewOut, cliBean);
     if (doBench) return runBenchmark(cliBean);
-#else
-    (void)argc;
-    (void)argv;
 #endif
 
     // Request 1 ms Windows timer granularity (eliminates 15.6ms Sleep() frame-pacing stutter!)
@@ -1801,6 +1811,12 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // A delayed login launch must not open settings over a running instance.
+        if (argc == 2 && std::strcmp(argv[1], "--startup") == 0) {
+            CloseHandle(hMutex);
+            timeEndPeriod(1);
+            return 0;
+        }
         // Already running! Pop open the running instance's settings menu right at the cursor
         // so users who can't spot the hidden Win11 ^ tray icon always have an instant entry point!
         HWND existing = nullptr;
