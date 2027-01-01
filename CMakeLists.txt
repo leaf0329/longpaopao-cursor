@@ -30,6 +30,7 @@ function(configure_shu_target target_name is_gui)
 
     if(is_gui)
         target_compile_definitions(${target_name} PRIVATE SHUBEAN_DESKTOP_ONLY)
+        target_link_libraries(${target_name} PRIVATE advapi32)
     else()
         target_link_libraries(${target_name} PRIVATE psapi)
     endif()

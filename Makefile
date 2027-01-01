@@ -73,7 +73,7 @@ $(RES_OBJ): $(RC_FILE) res/shubean.ico | $(BUILD_DIR)
 	$(WINDRES) -c 65001 -O coff $(RC_FILE) -o $@
 
 $(DESKTOP_EXE): $(SRC) $(HEADERS) $(RES_OBJ) | $(BUILD_DIR)
-	$(CXX) $(CPPFLAGS) -DSHUBEAN_DESKTOP_ONLY $(CXXFLAGS) -mwindows $(SRC) $(RES_OBJ) -o $@ $(LDFLAGS) $(BASE_LDLIBS)
+	$(CXX) $(CPPFLAGS) -DSHUBEAN_DESKTOP_ONLY $(CXXFLAGS) -mwindows $(SRC) $(RES_OBJ) -o $@ $(LDFLAGS) $(BASE_LDLIBS) -ladvapi32
 
 $(CLI_EXE): $(SRC) $(HEADERS) | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SRC) -o $@ $(LDFLAGS) $(CLI_LDLIBS)
