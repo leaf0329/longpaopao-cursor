@@ -47,6 +47,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
 #ifndef SHUBEAN_DESKTOP_ONLY
 #pragma comment(lib, "psapi.lib")
 #endif
@@ -75,6 +76,7 @@ enum MenuCmd : UINT {
     CMD_BEAN_LING    = 1009,
     CMD_STICKER      = 1010,
     CMD_HIDE_CAPTURE = 1013,
+    CMD_AUTOSTART    = 1014,
 
     // Custom size dialog control IDs
     IDC_SIZE_EDIT    = 2001,
@@ -196,6 +198,7 @@ struct AppState {
     bool rawInputRegistered = false;
     bool captureAffinityApplied = false;
     bool dpiDirty = true;
+    std::wstring exePath;
     std::wstring configPath;
     std::wstring pendingLastSilenced;
 
@@ -237,13 +240,152 @@ struct AppState {
 
 AppState* g_app = nullptr;
 
-std::wstring getExeConfigPath() {
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    std::wstring s(exePath);
+std::wstring getExePath() {
+    std::vector<wchar_t> buf(512, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) return {};
+        if (n < buf.size() - 1) return std::wstring(buf.data(), n);
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2, L'\0');
+    }
+}
+
+std::wstring getExeConfigPath(const std::wstring& exePath) {
+    std::wstring s = exePath;
     size_t slash = s.find_last_of(L"\\/");
     if (slash != std::wstring::npos) s = s.substr(0, slash + 1);
     return s + L"preferences.ini";
+}
+
+constexpr const wchar_t* AUTOSTART_RUN_KEY      = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t* AUTOSTART_APPROVED_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+constexpr const wchar_t* AUTOSTART_VAL_NAME     = L"ShuBeanCursor";
+
+std::wstring extractRegCommandExe(const std::wstring& cmd) {
+    size_t b = 0, e = cmd.size();
+    while (b < e && (cmd[b] == L' ' || cmd[b] == L'\t')) ++b;
+    while (e > b && (cmd[e - 1] == L' ' || cmd[e - 1] == L'\t')) --e;
+    if (b >= e) return {};
+    if (cmd[b] == L'"') {
+        size_t close = cmd.find(L'"', b + 1);
+        if (close != std::wstring::npos && close > b + 1) {
+            return cmd.substr(b + 1, close - (b + 1));
+        }
+        return {};
+    }
+    std::wstring trimmed = cmd.substr(b, e - b);
+    // For manually written unquoted paths that may contain spaces, preserve full path up to ".exe" boundary first!
+    if (GetFileAttributesW(trimmed.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return trimmed;
+    }
+    for (size_t i = 0; i + 4 <= trimmed.size(); ++i) {
+        if (CompareStringOrdinal(trimmed.c_str() + i, 4, L".exe", 4, TRUE) == CSTR_EQUAL) {
+            size_t endExe = i + 4;
+            if (endExe == trimmed.size() || trimmed[endExe] == L' ' || trimmed[endExe] == L'\t') {
+                return trimmed.substr(0, endExe);
+            }
+        }
+    }
+    size_t sp = trimmed.find_first_of(L" \t");
+    return (sp != std::wstring::npos) ? trimmed.substr(0, sp) : trimmed;
+}
+
+bool isStartupApprovedDisabled() {
+    BYTE buf[32]{};
+    DWORD cb = sizeof(buf);
+    LSTATUS rc = RegGetValueW(HKEY_CURRENT_USER, AUTOSTART_APPROVED_KEY, AUTOSTART_VAL_NAME,
+                              RRF_RT_REG_BINARY, nullptr, buf, &cb);
+    // On Win10/11 StartupApproved\Run, odd leading byte (e.g. 0x03/0x07) means user disabled it in Task Manager / Settings!
+    return (rc == ERROR_SUCCESS && cb >= 1 && (buf[0] & 0x01) != 0);
+}
+
+bool queryAutoStartEntry(const std::wstring& curExePath, bool& outMatchesThisExe, std::wstring& outRegExe) {
+    outMatchesThisExe = false;
+    outRegExe.clear();
+    if (curExePath.empty()) return false;
+
+    // RegGetValueW atomically enforces string type, expands REG_EXPAND_SZ env vars, and guarantees NUL termination!
+    constexpr DWORD kStrFlags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    DWORD cb = 0;
+    LSTATUS rc = RegGetValueW(HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, AUTOSTART_VAL_NAME, kStrFlags, nullptr, nullptr, &cb);
+    if (rc != ERROR_SUCCESS || cb < sizeof(wchar_t) || cb > 65536) return false;
+
+    std::vector<wchar_t> buf(cb / sizeof(wchar_t) + 2, L'\0');
+    DWORD outCb = static_cast<DWORD>(buf.size() * sizeof(wchar_t));
+    rc = RegGetValueW(HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, AUTOSTART_VAL_NAME, kStrFlags, nullptr, buf.data(), &outCb);
+    if (rc != ERROR_SUCCESS) return false;
+    buf[std::min(buf.size() - 1, static_cast<size_t>(outCb / sizeof(wchar_t)))] = L'\0';
+
+    if (isStartupApprovedDisabled()) return false;
+    outRegExe = extractRegCommandExe(buf.data());
+    if (outRegExe.empty()) return false;
+    outMatchesThisExe = (CompareStringOrdinal(outRegExe.c_str(), -1, curExePath.c_str(), -1, TRUE) == CSTR_EQUAL);
+    return true;
+}
+
+bool isAutoStartEnabledForThisExe(const std::wstring& curExePath) {
+    bool matches = false;
+    std::wstring regExe;
+    return queryAutoStartEntry(curExePath, matches, regExe) && matches;
+}
+
+bool setAutoStartEnabled(bool enable, const std::wstring& curExePath) {
+    if (enable) {
+        if (curExePath.empty() || curExePath.find_first_of(L"\"\r\n") != std::wstring::npos) return false;
+        HKEY hKey = nullptr;
+        LSTATUS rc = RegCreateKeyExW(HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr);
+        if (rc != ERROR_SUCCESS) return false;
+        std::wstring quoted = L"\"" + curExePath + L"\"";
+        rc = RegSetValueExW(hKey, AUTOSTART_VAL_NAME, 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(quoted.c_str()),
+                            static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(hKey);
+        if (rc != ERROR_SUCCESS) return false;
+
+        // Clear any stale Task Manager / Windows Settings disabled override and verify Windows won't still block launch!
+        HKEY hApp = nullptr;
+        LSTATUS arc = RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_APPROVED_KEY, 0, KEY_SET_VALUE, &hApp);
+        if (arc == ERROR_SUCCESS) {
+            RegDeleteValueW(hApp, AUTOSTART_VAL_NAME);
+            RegCloseKey(hApp);
+        }
+        return !isStartupApprovedDisabled();
+    }
+
+    HKEY hKey = nullptr;
+    LSTATUS rc = RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_RUN_KEY, 0, KEY_SET_VALUE, &hKey);
+    bool ok = false;
+    if (rc == ERROR_FILE_NOT_FOUND) {
+        ok = true;
+    } else if (rc == ERROR_SUCCESS) {
+        LSTATUS drc = RegDeleteValueW(hKey, AUTOSTART_VAL_NAME);
+        RegCloseKey(hKey);
+        ok = (drc == ERROR_SUCCESS || drc == ERROR_FILE_NOT_FOUND);
+    }
+    if (ok) {
+        HKEY hApp = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, AUTOSTART_APPROVED_KEY, 0, KEY_SET_VALUE, &hApp) == ERROR_SUCCESS) {
+            RegDeleteValueW(hApp, AUTOSTART_VAL_NAME);
+            RegCloseKey(hApp);
+        }
+    }
+    return ok;
+}
+
+void repairMovedAutoStart(const std::wstring& curExePath) {
+    // If the user previously enabled auto-start and later moved/upgraded the portable exe (deleting the old path),
+    // automatically keep the HKCU\...\Run path pointing to the live executable!
+    bool matches = false;
+    std::wstring regExe;
+    if (queryAutoStartEntry(curExePath, matches, regExe) && !matches && !regExe.empty()) {
+        if (GetFileAttributesW(regExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                setAutoStartEnabled(true, curExePath);
+            }
+        }
+    }
 }
 
 std::wstring normalizeProcEntry(const std::wstring& raw) {
@@ -1241,8 +1383,10 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSilence), silenceLabel);
     AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hDemo),    L"动作演示(中键=拉长豆)");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+    const bool autoStartOn = isAutoStartEnabledForThisExe(app.exePath);
     AppendMenuW(hMenu, MF_STRING | (app.cfg.stickerBorder ? MF_CHECKED : 0), CMD_STICKER,      L"贴纸白边");
     AppendMenuW(hMenu, MF_STRING | (app.cfg.hideInCapture ? MF_CHECKED : 0), CMD_HIDE_CAPTURE, L"截图/录屏时隐身");
+    AppendMenuW(hMenu, MF_STRING | (autoStartOn ? MF_CHECKED : 0),           CMD_AUTOSTART,    L"开机自启动");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, L"作者：Bilibili@Enys型量产机器人10021号");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
@@ -1529,6 +1673,21 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     applyCaptureAffinity(app);
                     changed = true;
                     break;
+                case CMD_AUTOSTART: {
+                    const bool wantEnable = !isAutoStartEnabledForThisExe(app.exePath);
+                    if (!setAutoStartEnabled(wantEnable, app.exePath)) {
+                        // Guard against tray-menu re-entrancy & stray click leak while modal alert is visible
+                        app.menuOpen = true;
+                        MessageBoxW(nullptr,
+                                    wantEnable ? L"设置开机自启动失败，可能被安全软件或系统策略拦截。"
+                                               : L"取消开机自启动失败，请检查系统权限或注册表设置。",
+                                    L"龙泡泡桌面指针", MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+                        app.mouse.leftClicked = false;
+                        app.mouse.rightClicked = false;
+                        app.menuOpen = false;
+                    }
+                    break;
+                }
 
                 case CMD_DEMO_HAPPY: app.controller.triggerDemo(shu::ClipId::HappyHop, 2.8f); break;
                 case CMD_DEMO_LONG:  app.controller.triggerDemo(shu::ClipId::LongStretch, 3.0f); break;
@@ -1833,8 +1992,10 @@ int main(int argc, char** argv) {
     AppState app;
     g_app = &app;
     app.wmShowSettings = wmShowSettings;
-    app.configPath = getExeConfigPath();
+    app.exePath = getExePath();
+    app.configPath = getExeConfigPath(app.exePath);
     loadConfig(app.cfg, app.configPath);
+    repairMovedAutoStart(app.exePath);
 
     app.wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
