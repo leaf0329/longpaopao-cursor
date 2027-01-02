@@ -8,6 +8,7 @@ enum class BeanId : int {
     Shu  = 0, // 黍泡泡 (Shu Bean)
     Nian = 1, // 年泡泡 (Nian Bean)
     Dusk = 2, // 夕泡泡 (Dusk Bean)
+    Ling = 3, // 令泡泡 (Ling Bean)
 };
 
 enum class FaceExpr : int {

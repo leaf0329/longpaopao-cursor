@@ -72,6 +72,7 @@ enum MenuCmd : UINT {
     CMD_BEAN_NIAN    = 1006,
     CMD_BEAN_DUSK    = 1007,
     CMD_SIZE_CUSTOM  = 1008,
+    CMD_BEAN_LING    = 1009,
     CMD_STICKER      = 1010,
     CMD_HIDE_CAPTURE = 1013,
 
@@ -146,7 +147,7 @@ enum MenuCmd : UINT {
 };
 
 struct AppConfig {
-    int  beanId           = 0;     // 0=Shu(黍泡泡), 1=Nian(年泡泡), 2=Dusk(夕泡泡)
+    int  beanId           = 0;     // 0=Shu(黍泡泡), 1=Nian(年泡泡), 2=Dusk(夕泡泡), 3=Ling(令泡泡)
     int  sizePct          = 100;   // 40..250 (100% = 204 logical px)
     int  behaviorMode     = 0;     // 0=Follow, 1=FreeRoam, 2=Stationary
     int  followDistPx     = 56;    // 30..400 logical px (default 56)
@@ -343,12 +344,14 @@ bool parseIniIntStrict(const wchar_t* s, int& outVal) {
 const wchar_t* beanNameCn(int beanId) {
     if (beanId == 1) return L"年泡泡";
     if (beanId == 2) return L"夕泡泡";
+    if (beanId == 3) return L"令泡泡";
     return L"黍泡泡";
 }
 
 const wchar_t* beanZoomieLabel(int beanId) {
     if (beanId == 1) return L"喷火冲刺(Zoomie)";
     if (beanId == 2) return L"泼墨冲刺(Zoomie)";
+    if (beanId == 3) return L"踏云冲刺(Zoomie)";
     return L"彩虹冲刺(Zoomie)";
 }
 
@@ -356,12 +359,13 @@ const wchar_t* beanZoomieLabel(int beanId) {
 const char* beanNameEn(shu::BeanId bean) {
     if (bean == shu::BeanId::Nian) return "Nian";
     if (bean == shu::BeanId::Dusk) return "Dusk";
+    if (bean == shu::BeanId::Ling) return "Ling";
     return "Shu";
 }
 #endif
 
 void loadConfig(AppConfig& cfg, const std::wstring& path) {
-    cfg.beanId           = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"BeanId", 0, path.c_str()), 0, 2);
+    cfg.beanId           = std::clamp<int>(GetPrivateProfileIntW(L"ShuBean", L"BeanId", 0, path.c_str()), 0, 3);
     wchar_t pctBuf[32]{};
     GetPrivateProfileStringW(L"ShuBean", L"SizePct", L"__MISSING__", pctBuf, static_cast<DWORD>(std::size(pctBuf)), path.c_str());
     if (std::wcscmp(pctBuf, L"__MISSING__") != 0) {
@@ -1071,6 +1075,7 @@ void showTrayMenu(AppState& app) {
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 0 ? MF_CHECKED : 0), CMD_BEAN_SHU,  L"黍泡泡(Shu Bean)");
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 1 ? MF_CHECKED : 0), CMD_BEAN_NIAN, L"年泡泡(Nian Bean)");
     AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 2 ? MF_CHECKED : 0), CMD_BEAN_DUSK, L"夕泡泡(Dusk Bean)");
+    AppendMenuW(hBean, MF_STRING | (app.cfg.beanId == 3 ? MF_CHECKED : 0), CMD_BEAN_LING, L"令泡泡(Ling Bean)");
 
     HMENU hMode = CreatePopupMenu();
     AppendMenuW(hMode, MF_STRING | (app.cfg.behaviorMode == 0 ? MF_CHECKED : 0), CMD_MODE_FOLLOW, L"跟随鼠标(默认)");
@@ -1331,8 +1336,11 @@ LRESULT CALLBACK inputWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             switch (LOWORD(wp)) {
                 case CMD_BEAN_SHU:
                 case CMD_BEAN_NIAN:
-                case CMD_BEAN_DUSK: {
-                    int nextId = (LOWORD(wp) == CMD_BEAN_NIAN) ? 1 : ((LOWORD(wp) == CMD_BEAN_DUSK) ? 2 : 0);
+                case CMD_BEAN_DUSK:
+                case CMD_BEAN_LING: {
+                    int nextId = (LOWORD(wp) == CMD_BEAN_NIAN) ? 1
+                               : ((LOWORD(wp) == CMD_BEAN_DUSK) ? 2
+                               : ((LOWORD(wp) == CMD_BEAN_LING) ? 3 : 0));
                     if (app.cfg.beanId != nextId) {
                         app.cfg.beanId = nextId;
                         changed = true;
@@ -1775,6 +1783,8 @@ int main(int argc, char** argv) {
             cliBean = shu::BeanId::Nian;
         } else if (std::strcmp(argv[i], "--dusk") == 0) {
             cliBean = shu::BeanId::Dusk;
+        } else if (std::strcmp(argv[i], "--ling") == 0) {
+            cliBean = shu::BeanId::Ling;
         } else if (std::strcmp(argv[i], "--preview-sheet") == 0 && i + 1 < argc) {
             previewOut = argv[++i];
         } else if (std::strcmp(argv[i], "--benchmark") == 0) {
